@@ -1,0 +1,621 @@
+// codex-bridge MCP Server：向 Antigravity 模型与侧边栏 MCP App 同时暴露共享 Codex 会话能力。
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  RESOURCE_MIME_TYPE,
+  registerAppResource,
+  registerAppTool,
+} from "@modelcontextprotocol/ext-apps/server";
+import { z } from "zod";
+import { CodexAcpBridge } from "./acp-client.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, "..");
+
+export const APP_URI = "ui://codex-bridge/app.html";
+
+/**
+ * 解析命令行参数中的 --data-dir。
+ */
+function parseDataDir(argv) {
+  for (const arg of argv) {
+    if (arg.startsWith("--data-dir=")) {
+      return arg.slice("--data-dir=".length);
+    }
+  }
+  return path.join(PLUGIN_ROOT, ".data");
+}
+
+/**
+ * 读取打包后的单文件侧边栏 HTML（支持 CODEX_BRIDGE_UI_HTML 环境变量覆盖以便快速热迭代）。
+ */
+async function readUiHtml() {
+  const overridePath = process.env.CODEX_BRIDGE_UI_HTML;
+  const htmlPath = overridePath || path.join(PLUGIN_ROOT, "ui", "dist", "app.html");
+  if (!fs.existsSync(htmlPath)) {
+    return `<!doctype html><html><body><p>Codex Bridge UI 尚未构建，请运行 npm run build:ui。</p></body></html>`;
+  }
+  return fsp.readFile(htmlPath, "utf-8");
+}
+
+/**
+ * 格式化工具返回，同时提供模型可读的 text 与 App 使用的 structuredContent。
+ */
+function okResult(summaryText, structuredContent) {
+  return {
+    content: [{ type: "text", text: summaryText }],
+    structuredContent,
+  };
+}
+
+/**
+ * 构建 codex-bridge McpServer 实例（便于生产启动与单元测试复用）。
+ */
+export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
+  const activeBridge = bridge || new CodexAcpBridge({ defaultCwd });
+  let lastKnownWorkspaceCwd =
+    defaultCwd && path.resolve(defaultCwd) !== PLUGIN_ROOT
+      ? path.resolve(defaultCwd)
+      : process.env.WORKSPACE_ROOT
+        ? path.resolve(process.env.WORKSPACE_ROOT)
+        : null;
+
+  const server = new McpServer(
+    { name: "codex-bridge", version: "1.0.0" },
+    { capabilities: { resources: {}, tools: {} } },
+  );
+
+  /**
+   * 动态解析当前对话所在的工作目录（优先显式参数 -> MCP roots -> 钩子记录的 workspace-context.json -> 最近项目）。
+   */
+  async function resolveWorkspaceContext(explicitCwd) {
+    if (explicitCwd && path.resolve(explicitCwd) !== PLUGIN_ROOT) {
+      lastKnownWorkspaceCwd = path.resolve(explicitCwd);
+      if (activeBridge.dataDir) {
+        try {
+          await fsp.mkdir(activeBridge.dataDir, { recursive: true });
+          await fsp.writeFile(
+            path.join(activeBridge.dataDir, "workspace-context.json"),
+            JSON.stringify(
+              {
+                workspacePaths: [lastKnownWorkspaceCwd],
+                cwd: lastKnownWorkspaceCwd,
+                updatedAt: Date.now(),
+              },
+              null,
+              2,
+            ),
+            "utf-8",
+          );
+        } catch {
+          // 忽略缓存写入失败
+        }
+      }
+    }
+    const workspaceRoots = [];
+    const pushRoot = (p) => {
+      if (!p) return;
+      const resolved = path.resolve(p);
+      if (resolved === PLUGIN_ROOT) return;
+      if (!workspaceRoots.some((x) => x.toLowerCase() === resolved.toLowerCase())) {
+        workspaceRoots.push(resolved);
+      }
+    };
+
+    try {
+      if (server.server.getClientCapabilities()?.roots) {
+        const res = await server.server.listRoots();
+        for (const root of res?.roots || []) {
+          if (root?.uri?.startsWith("file://")) {
+            pushRoot(fileURLToPath(root.uri));
+          }
+        }
+      }
+    } catch {
+      // 宿主不支持或未返回 roots 时走回退逻辑
+    }
+
+    // 读取 SessionStart / PreInvocation 钩子写入的当前对话工作区上下文
+    if (activeBridge.dataDir) {
+      try {
+        const raw = await fsp.readFile(
+          path.join(activeBridge.dataDir, "workspace-context.json"),
+          "utf-8",
+        );
+        const ctx = JSON.parse(raw);
+        for (const p of ctx?.workspacePaths || []) pushRoot(p);
+        if (ctx?.cwd) pushRoot(ctx.cwd);
+      } catch {
+        // 尚无钩子记录时继续回退
+      }
+    }
+
+    if (workspaceRoots.length > 0) {
+      lastKnownWorkspaceCwd = workspaceRoots[0];
+    }
+
+    let fallbackSessionCwd = null;
+    if (!workspaceRoots[0] && !lastKnownWorkspaceCwd) {
+      for (const s of activeBridge.sessions.values()) {
+        if (s?.cwd && path.resolve(s.cwd) !== PLUGIN_ROOT) {
+          fallbackSessionCwd = path.resolve(s.cwd);
+          break;
+        }
+      }
+      if (!fallbackSessionCwd) {
+        for (const item of activeBridge.persistedIndex.values()) {
+          if (item?.cwd && path.resolve(item.cwd) !== PLUGIN_ROOT) {
+            fallbackSessionCwd = path.resolve(item.cwd);
+            break;
+          }
+        }
+      }
+    }
+
+    const resolvedDefault =
+      workspaceRoots[0] ||
+      lastKnownWorkspaceCwd ||
+      (activeBridge.defaultCwd && path.resolve(activeBridge.defaultCwd) !== PLUGIN_ROOT
+        ? path.resolve(activeBridge.defaultCwd)
+        : null) ||
+      fallbackSessionCwd ||
+      process.cwd();
+
+    return { defaultCwd: resolvedDefault, workspaceRoots, pluginRoot: PLUGIN_ROOT };
+  }
+
+  // 注册侧边栏 UI 资源
+  registerAppResource(
+    server,
+    "Codex Console",
+    APP_URI,
+    {
+      description: "Interactive Codex console rendered in Antigravity side pane or global view.",
+      _meta: {
+        ui: {
+          prefersBorder: false,
+        },
+      },
+    },
+    async () => ({
+      contents: [
+        {
+          uri: APP_URI,
+          mimeType: RESOURCE_MIME_TYPE,
+          text: await readUiHtml(),
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    }),
+  );
+
+  // 1. 打开/刷新侧边栏窗口（同时暴露 aux_pane 与 global 入口）
+  registerAppTool(
+    server,
+    "codex_open_panel",
+    {
+      title: "Codex",
+      description:
+        "Open or focus the interactive Codex console in the side pane (or refresh it onto a specific shared session).",
+      inputSchema: z.object({
+        sessionId: z.string().optional().describe("Optional shared Codex session ID to focus"),
+        cwd: z.string().optional().describe("Current conversation workspace directory"),
+      }),
+      _meta: {
+        ui: {
+          resourceUri: APP_URI,
+          visibility: ["model", "app"],
+        },
+        "com.google.antigravity/ui": {
+          entrypoints: [
+            { type: "aux_pane", title: "Codex" },
+            { type: "global", title: "Codex" },
+          ],
+        },
+      },
+    },
+    async ({ sessionId, cwd } = {}) => {
+      const list = await activeBridge.listSessions({ includeRemote: true });
+      const ws = await resolveWorkspaceContext(cwd);
+      const opts = await activeBridge.getSessionOptions({ cwd: ws.defaultCwd });
+      const targetId = sessionId || list.activeSessionId;
+      const snapshot = targetId ? await activeBridge.getSessionSnapshot(targetId, { hydrate: Boolean(sessionId) }) : null;
+      const structured = {
+        ...ws,
+        ...list,
+        defaultConfigOptions: opts.configOptions,
+        session: snapshot,
+      };
+      const summary = snapshot
+        ? `已打开 Codex 控制台，当前聚焦会话：${snapshot.title} (${snapshot.sessionId})，状态：${snapshot.status}。`
+        : `已打开 Codex 控制台（当前共有 ${list.sessions.length} 个会话，可在面板中直接新建或选择会话）。`;
+      return okResult(summary, structured);
+    },
+  );
+
+  // 2. 列出所有共享会话
+  server.registerTool(
+    "codex_list_sessions",
+    {
+      title: "List Codex Sessions",
+      description: "List all shared Codex sessions created by either Antigravity or the user sidebar.",
+      inputSchema: z.object({}),
+    },
+    async () => {
+      const list = await activeBridge.listSessions({ includeRemote: true });
+      const ws = await resolveWorkspaceContext();
+      const lines = list.sessions.map(
+        (s) =>
+          `- ${s.sessionId} | ${s.title} | 状态=${s.status} | 模式=${s.currentModeId || "-"} | 模型=${s.currentModelId || "-"} | 待审批=${s.pendingPermissionCount}`,
+      );
+      const summary = lines.length
+        ? `当前默认工作区：${ws.defaultCwd}\n共有 ${lines.length} 个共享 Codex 会话（当前活跃：${list.activeSessionId || "无"}）：\n${lines.join("\n")}`
+        : `当前默认工作区：${ws.defaultCwd}\n当前暂无共享 Codex 会话，可调用 codex_start_session 创建。`;
+      return okResult(summary, { ...ws, ...list });
+    },
+  );
+
+  // 3. 创建新的共享会话
+  server.registerTool(
+    "codex_start_session",
+    {
+      title: "Start Codex Session",
+      description:
+        "Create a new shared Codex ACP session visible to both Antigravity and the Codex sidebar.",
+      inputSchema: z.object({
+        cwd: z.string().optional().describe("Workspace root directory (defaults to current workspace)"),
+        title: z.string().optional().describe("Human-friendly session title"),
+        modeId: z
+          .string()
+          .optional()
+          .describe("Initial permission/sandbox mode, e.g. read-only, workspace-write, agent"),
+        modelId: z.string().optional().describe("Optional Codex model ID"),
+        effort: z.string().optional().describe("Optional reasoning effort, e.g. low, medium, high"),
+        createdBy: z.enum(["model", "user"]).optional().describe("Originator tag"),
+      }),
+    },
+    async (args = {}) => {
+      const ws = await resolveWorkspaceContext(args.cwd);
+      const targetCwd = args.cwd || ws.defaultCwd;
+      const prefs = activeBridge.projectPrefs?.projectDefaults?.[path.resolve(targetCwd)] || {};
+      const snapshot = await activeBridge.startSession({
+        cwd: targetCwd,
+        title: args.title,
+        modeId: args.modeId ?? prefs.modeId,
+        modelId: args.modelId ?? prefs.modelId,
+        effort: args.effort ?? prefs.effort,
+        createdBy: args.createdBy || "model",
+      });
+      return okResult(
+        `已创建 Codex 会话 ${snapshot.sessionId}（标题：${snapshot.title}，目录：${snapshot.cwd}，模式：${snapshot.modes?.currentModeId || "默认"}）。`,
+        { session: snapshot },
+      );
+    },
+  );
+
+  // 4. 向 Codex 发送任务或对话消息
+  server.registerTool(
+    "codex_send_prompt",
+    {
+      title: "Send Prompt to Codex",
+      description:
+        "Send a prompt to a shared Codex session (or auto-create one if none is active). Returns Codex output or pending permission requests.",
+      inputSchema: z.object({
+        sessionId: z.string().optional().describe("Target session ID; defaults to active session or creates one"),
+        prompt: z.string().min(1).describe("Instruction or question for Codex"),
+        author: z.enum(["model", "user"]).optional().describe("Who sent this prompt"),
+        wait: z
+          .boolean()
+          .optional()
+          .describe("Wait for turn completion (true by default for model, false for non-blocking UI)"),
+        timeoutMs: z.number().int().positive().optional().describe("Wait timeout in milliseconds (default 120000)"),
+        cwd: z.string().optional().describe("Working directory if auto-creating a new session"),
+        modeId: z.string().optional().describe("Initial mode if auto-creating a new session"),
+      }),
+    },
+    async (args) => {
+      const ws = await resolveWorkspaceContext(args.cwd);
+      let targetSessionId = args.sessionId;
+      if (!targetSessionId) {
+        const list = await activeBridge.listSessions();
+        targetSessionId = list.activeSessionId;
+        if (!targetSessionId) {
+          const created = await activeBridge.startSession({
+            cwd: args.cwd || ws.defaultCwd,
+            modeId: args.modeId,
+            createdBy: args.author || "model",
+          });
+          targetSessionId = created.sessionId;
+        }
+      }
+
+      const result = await activeBridge.sendPrompt({
+        sessionId: targetSessionId,
+        prompt: args.prompt,
+        author: args.author || "model",
+        wait: args.wait ?? true,
+        timeoutMs: args.timeoutMs ?? 120000,
+      });
+
+      let summary;
+      if (result.steered) {
+        summary = `已向正在运行的会话 ${result.sessionId} 插入引导消息。`;
+      } else if (result.started) {
+        summary = `已在会话 ${result.sessionId} 启动 Codex 回合（后台运行中）。`;
+      } else if (result.outcome === "waiting_permission") {
+        const perms = result.pendingPermissions
+          .map((p) => `[${p.permissionId}] ${p.toolCall?.title || p.toolCall?.kind || "操作"}`)
+          .join("; ");
+        summary = `Codex 会话 ${result.sessionId} 正在等待安全审批：${perms}。请确认后调用 codex_respond_permission 或在侧边栏面板中审批。`;
+      } else if (result.outcome === "timeout") {
+        summary = `Codex 会话 ${result.sessionId} 仍在运行中（等待超时），可稍后调用 codex_get_session 查看进展。\n当前已输出：\n${result.assistantText || "(暂无文本输出)"}`;
+      } else {
+        summary = result.assistantText || `Codex 回合已完成（stopReason=${result.stopReason}）。`;
+      }
+
+      return okResult(summary, result);
+    },
+  );
+
+  // 5. 查询会话详情与完整消息流
+  server.registerTool(
+    "codex_get_session",
+    {
+      title: "Get Codex Session",
+      description: "Read the timeline, tool calls, diffs, mode/model state, and pending permissions of a session.",
+      inputSchema: z.object({
+        sessionId: z.string().optional().describe("Target session ID (defaults to active session)"),
+        maxTimelineItems: z.number().int().positive().optional().describe("Max timeline entries to include"),
+      }),
+    },
+    async ({ sessionId, maxTimelineItems } = {}) => {
+      const snapshot = await activeBridge.getSessionSnapshot(sessionId, {
+        maxTimelineItems: maxTimelineItems ?? 120,
+      });
+      if (!snapshot) {
+        return okResult("未找到指定会话。", { session: null });
+      }
+      const lastAssistant = [...snapshot.timeline]
+        .reverse()
+        .find((i) => i.kind === "assistant")?.text;
+      const summary = [
+        `会话：${snapshot.title} (${snapshot.sessionId})`,
+        `状态：${snapshot.status} | 模式：${snapshot.modes?.currentModeId || "-"} | 模型：${snapshot.models?.currentModelId || "-"}`,
+        `待审批：${snapshot.pendingPermissions.length}`,
+        lastAssistant ? `最新回复：\n${lastAssistant.slice(0, 1200)}` : "暂无回复内容。",
+      ].join("\n");
+      return okResult(summary, { session: snapshot });
+    },
+  );
+
+  // 6. 切换模型、推理强度或权限模式
+  server.registerTool(
+    "codex_set_config",
+    {
+      title: "Configure Codex Session",
+      description: "Switch permission/sandbox mode or update a session config option (such as model or reasoning effort).",
+      inputSchema: z.object({
+        sessionId: z.string().describe("Target session ID"),
+        modeId: z.string().optional().describe("New mode ID (e.g. read-only, workspace-write, agent)"),
+        configId: z.string().optional().describe("Config option ID (e.g. model, reasoning_effort)"),
+        value: z.union([z.string(), z.boolean()]).optional().describe("Config option value"),
+      }),
+    },
+    async (args) => {
+      const snapshot = await activeBridge.setConfig(args);
+      if (snapshot?.cwd) {
+        const defaults = {};
+        if (args.modeId) defaults.modeId = args.modeId;
+        if (args.configId === "model" && typeof args.value === "string") defaults.modelId = args.value;
+        if (args.configId === "mode" && typeof args.value === "string") defaults.modeId = args.value;
+        if (args.configId === "reasoning_effort" && typeof args.value === "string") {
+          defaults.effort = args.value;
+        }
+        if (Object.keys(defaults).length > 0) {
+          await activeBridge.manageProject({
+            action: "set_defaults",
+            cwd: snapshot.cwd,
+            defaults,
+          });
+        }
+      }
+      return okResult(
+        `已更新会话 ${snapshot.sessionId} 配置（模式：${snapshot.modes?.currentModeId || "-"}，模型：${snapshot.models?.currentModelId || "-"}）。`,
+        { session: snapshot },
+      );
+    },
+  );
+
+  // 7. 响应安全审批请求
+  server.registerTool(
+    "codex_respond_permission",
+    {
+      title: "Respond to Codex Permission",
+      description: "Approve or reject a pending Codex permission request by permissionId and optionId.",
+      inputSchema: z.object({
+        permissionId: z.string().describe("Pending permission ID"),
+        optionId: z.string().optional().describe("Selected option ID from pendingPermissions[].options"),
+        cancel: z.boolean().optional().describe("Set true to cancel/reject the permission request"),
+      }),
+    },
+    async (args) => {
+      const res = await activeBridge.respondPermission(args);
+      return okResult(
+        res.outcome === "cancelled"
+          ? `已取消审批请求 ${res.permissionId}。`
+          : `已审批请求 ${res.permissionId}，选择选项：${res.optionId}。`,
+        res,
+      );
+    },
+  );
+
+  // 8. 取消正在执行的 Codex 回合
+  server.registerTool(
+    "codex_cancel",
+    {
+      title: "Cancel Codex Turn",
+      description: "Cancel the currently running turn in a Codex session.",
+      inputSchema: z.object({
+        sessionId: z.string().describe("Target session ID"),
+      }),
+    },
+    async ({ sessionId }) => {
+      const res = await activeBridge.cancelTurn(sessionId);
+      return okResult(`已发送取消信号给会话 ${sessionId}。`, res);
+    },
+  );
+
+  // 8.5 重命名会话
+  server.registerTool(
+    "codex_rename_session",
+    {
+      title: "Rename Codex Session",
+      description: "Rename a shared Codex session title.",
+      inputSchema: z.object({
+        sessionId: z.string().describe("Target session ID"),
+        title: z.string().min(1).describe("New session title"),
+      }),
+    },
+    async (args) => {
+      const res = await activeBridge.renameSession(args);
+      return okResult(`已将会话 ${res.sessionId} 重命名为「${res.title}」。`, res);
+    },
+  );
+
+  // 8.6 分叉会话
+  server.registerTool(
+    "codex_fork_session",
+    {
+      title: "Fork Codex Session",
+      description: "Fork a new Codex session branch from an existing session.",
+      inputSchema: z.object({
+        sessionId: z.string().describe("Source session ID"),
+        cwd: z.string().optional(),
+        title: z.string().optional(),
+      }),
+    },
+    async (args) => {
+      const snapshot = await activeBridge.forkSession(args);
+      return okResult(`已从会话 ${args.sessionId} 分叉创建新会话 ${snapshot.sessionId}。`, {
+        session: snapshot,
+      });
+    },
+  );
+
+  // 9. App 专用高频轮询与交互工具（仅 UI 可调用，不占用模型工具上下文）
+  server.registerTool(
+    "codex_app_snapshot",
+    {
+      title: "App Snapshot",
+      description: "Fetch session list and active session state for the Codex UI.",
+      inputSchema: z.object({
+        sessionId: z.string().optional(),
+        includeRemote: z.boolean().optional(),
+        hydrate: z.boolean().optional(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ sessionId, includeRemote, hydrate } = {}) => {
+      const list = await activeBridge.listSessions({ includeRemote: Boolean(includeRemote) });
+      const ws = await resolveWorkspaceContext();
+      const opts = await activeBridge.getSessionOptions({ cwd: ws.defaultCwd });
+      const targetId = sessionId || list.activeSessionId;
+      const session = targetId
+        ? await activeBridge.getSessionSnapshot(targetId, {
+            maxTimelineItems: 160,
+            hydrate: Boolean(hydrate || sessionId),
+          })
+        : null;
+      return okResult("ok", {
+        ...ws,
+        ...list,
+        defaultConfigOptions: opts.configOptions,
+        session,
+      });
+    },
+  );
+
+  server.registerTool(
+    "codex_app_manage_project",
+    {
+      title: "Manage Codex Projects",
+      description: "Add, remove, or toggle collapse state for a project directory.",
+      inputSchema: z.object({
+        action: z.enum(["add", "remove", "toggle_collapse", "set_defaults"]),
+        cwd: z.string(),
+        defaults: z.record(z.string(), z.any()).optional(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      const prefs = await activeBridge.manageProject(args);
+      return okResult("ok", { projectPrefs: prefs });
+    },
+  );
+
+  server.registerTool(
+    "codex_app_steer",
+    {
+      title: "Steer Codex Turn",
+      description: "Send mid-turn steering input from the Codex UI.",
+      inputSchema: z.object({
+        sessionId: z.string(),
+        prompt: z.string().min(1),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ sessionId, prompt }) => {
+      const res = await activeBridge.steerSession({ sessionId, prompt, author: "user" });
+      return okResult("ok", res);
+    },
+  );
+
+  server.registerTool(
+    "codex_app_delete_session",
+    {
+      title: "Delete Codex Session",
+      description: "Close and remove a Codex session from the shared list.",
+      inputSchema: z.object({
+        sessionId: z.string(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ sessionId }) => {
+      const res = await activeBridge.deleteSession(sessionId);
+      return okResult("ok", res);
+    },
+  );
+
+  return { server, bridge: activeBridge };
+}
+
+// 作为独立 stdio MCP Server 启动时执行连接
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectRun) {
+  const dataDir = parseDataDir(process.argv.slice(2));
+  const defaultCwd = process.env.WORKSPACE_ROOT || process.cwd();
+  const bridge = new CodexAcpBridge({ dataDir, defaultCwd });
+  const { server } = createCodexBridgeServer({ bridge, defaultCwd });
+  const transport = new StdioServerTransport();
+
+  const shutdown = async () => {
+    await bridge.close();
+    await server.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
+  await server.connect(transport);
+}

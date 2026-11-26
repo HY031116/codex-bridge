@@ -1,0 +1,166 @@
+// codex-bridge MCP Server 集成测试：通过 InMemoryTransport 验证资源读取、入口工具与共享会话协作流程。
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import {
+  AGENT_METHODS,
+  CLIENT_METHODS,
+  PROTOCOL_VERSION,
+  agent as createAcpAgent,
+} from "@agentclientprotocol/sdk";
+import { CodexAcpBridge } from "../server/acp-client.mjs";
+import { APP_URI, createCodexBridgeServer } from "../server/index.mjs";
+
+function createMockStreamFactory() {
+  const clientToAgent = new TransformStream();
+  const agentToClient = new TransformStream();
+
+  const mockAgent = createAcpAgent({ name: "mock-codex" });
+  mockAgent.onRequest(AGENT_METHODS.initialize, async () => ({
+    protocolVersion: PROTOCOL_VERSION,
+    agentInfo: { name: "mock-codex", version: "1.0.0" },
+    agentCapabilities: {},
+  }));
+  mockAgent.onRequest(AGENT_METHODS.session_new, async () => ({
+    sessionId: "sess_mcp_1",
+    modes: {
+      currentModeId: "workspace-write",
+      availableModes: [{ id: "workspace-write", name: "Workspace Write" }],
+    },
+    models: {
+      currentModelId: "gpt-5.3-codex",
+      availableModels: [{ modelId: "gpt-5.3-codex", name: "GPT-5.3 Codex" }],
+    },
+    configOptions: [],
+  }));
+  mockAgent.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
+    const promptText = ctx.params.prompt.map((b) => b.text).join("");
+    await ctx.client.notify(CLIENT_METHODS.session_update, {
+      sessionId: ctx.params.sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `Codex 回复：${promptText}` },
+      },
+    });
+    return { stopReason: "end_turn" };
+  });
+  mockAgent.onRequest(AGENT_METHODS.session_close, async () => ({}));
+
+  const conn = mockAgent.connect({
+    readable: clientToAgent.readable,
+    writable: agentToClient.writable,
+  });
+
+  return () => ({
+    stream: {
+      readable: agentToClient.readable,
+      writable: clientToAgent.writable,
+    },
+    dispose: () => conn.close(),
+  });
+}
+
+test("MCP Server 暴露侧边栏 UI 资源、入口元信息及完整会话工具", async () => {
+  const bridge = new CodexAcpBridge({
+    defaultCwd: process.cwd(),
+    createStream: createMockStreamFactory(),
+  });
+  const { server } = createCodexBridgeServer({ bridge, defaultCwd: process.cwd() });
+
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-host", version: "1.0.0" });
+
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    const resources = await client.listResources();
+    const uiRes = resources.resources.find((r) => r.uri === APP_URI);
+    assert.ok(uiRes, "应注册 ui://codex-bridge/app.html 资源");
+    assert.equal(uiRes.mimeType, "text/html;profile=mcp-app");
+
+    const htmlRead = await client.readResource({ uri: APP_URI });
+    assert.equal(htmlRead.contents[0].mimeType, "text/html;profile=mcp-app");
+    assert.ok(htmlRead.contents[0].text.includes("<script type=\"module\">"));
+
+    const tools = await client.listTools();
+    const openTool = tools.tools.find((t) => t.name === "codex_open_panel");
+    assert.ok(openTool);
+    assert.equal(openTool._meta?.ui?.resourceUri, APP_URI);
+    assert.equal(openTool._meta?.["ui/resourceUri"], APP_URI);
+    assert.deepEqual(
+      openTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.map((e) => e.type),
+      ["aux_pane", "global"],
+    );
+
+    // 模拟从侧边栏入口用空参数 {} 启动
+    const openRes = await client.callTool({ name: "codex_open_panel", arguments: {} });
+    assert.equal(openRes.structuredContent.sessions.length, 0);
+
+    // 模型发送任务（自动建会话）
+    const sendRes = await client.callTool({
+      name: "codex_send_prompt",
+      arguments: { prompt: "检查接口设计", author: "model", wait: true },
+    });
+    assert.equal(sendRes.structuredContent.assistantText, "Codex 回复：检查接口设计");
+
+    // UI 轮询共享状态可以看到模型刚创建的会话与消息
+    const appSnap = await client.callTool({ name: "codex_app_snapshot", arguments: {} });
+    assert.equal(appSnap.structuredContent.sessions.length, 1);
+    assert.equal(appSnap.structuredContent.session.createdBy, "model");
+  } finally {
+    await bridge.close();
+    await client.close();
+    await server.close();
+  }
+});
+
+test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 读取", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-ws-"));
+  const pluginRoot = path.resolve(process.cwd());
+  const hookScript = path.join(pluginRoot, "hooks", "record-workspace.mjs");
+  const expectedWs = path.resolve("d:/HYProject/ReuseProtocol");
+
+  try {
+    const stdout = execFileSync(process.execPath, [hookScript], {
+      input: JSON.stringify({
+        conversationId: "conv_1",
+        workspacePaths: [expectedWs],
+        cwd: expectedWs,
+      }),
+      env: {
+        ...process.env,
+        PLUGIN_ROOT: pluginRoot,
+        PLUGIN_DATA: dataDir,
+      },
+      encoding: "utf-8",
+    });
+    assert.deepEqual(JSON.parse(stdout.trim()), {});
+
+    const bridge = new CodexAcpBridge({
+      dataDir,
+      defaultCwd: pluginRoot,
+      createStream: createMockStreamFactory(),
+    });
+    const { server } = createCodexBridgeServer({ bridge, defaultCwd: pluginRoot });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-host", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const snap = await client.callTool({ name: "codex_app_snapshot", arguments: {} });
+      assert.equal(snap.structuredContent.defaultCwd, expectedWs);
+      assert.deepEqual(snap.structuredContent.workspaceRoots, [expectedWs]);
+    } finally {
+      await bridge.close();
+      await client.close();
+      await server.close();
+    }
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,12 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "1.0.0",
+  "description": "Connect Antigravity with local OpenAI Codex via ACP: collaborate directly with Codex tools and open a dedicated Codex side-pane console.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Codex 侧边栏面板，并新建一个只读会话审查当前工作区改动",
+    "让 Codex 帮我分析这个模块的边界条件，然后把结论汇总给我",
+    "列出当前共享的 Codex 会话，并接续最近一次对话"
+  ]
+}

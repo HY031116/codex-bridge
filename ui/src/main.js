@@ -1,0 +1,1876 @@
+// Codex 控制台前端：严格按宿主实际能力裁剪界面，支持预选模型/推理强度、乐观发送、斜杠命令补全与文件直达。
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+import { z } from "zod";
+
+const STARTER_PROMPTS = [
+  "只读审查当前工作区最近的改动，列出潜在风险",
+  "梳理当前项目的核心架构与入口流程",
+  "帮我排查最近遇到的报错并给出修复建议",
+];
+
+const FALLBACK_SLASH_COMMANDS = [
+  { name: "review", description: "对当前工作区做独立代码审查" },
+  { name: "review-branch", description: "审查当前分支相对主分支的改动" },
+  { name: "review-commit", description: "审查最近一次提交的改动" },
+  { name: "compact", description: "压缩当前 Codex 会话上下文" },
+  { name: "status", description: "查看当前会话与认证状态" },
+  { name: "skills", description: "列出 Codex 可用技能" },
+];
+
+const MODE_META = {
+  "workspace-write": { label: "帮我批准", desc: "工作区可写，敏感操作需确认" },
+  "read-only": { label: "只读模式", desc: "仅分析与审查，不修改文件" },
+  agent: { label: "自动执行", desc: "常规操作自动执行" },
+  "agent-full-access": { label: "全权限", desc: "无沙盒限制（高风险）" },
+};
+
+const TOOL_KIND_LABELS = {
+  execute: "终端",
+  edit: "编辑",
+  delete: "删除",
+  move: "移动",
+  read: "读取",
+  search: "搜索",
+  fetch: "网络",
+  think: "思考",
+};
+
+const el = {
+  shell: document.getElementById("shell"),
+  sideBackdrop: document.getElementById("sideBackdrop"),
+  sidebarToggleBtn: document.getElementById("sidebarToggleBtn"),
+  searchToggleBtn: document.getElementById("searchToggleBtn"),
+  sideSearchWrap: document.getElementById("sideSearchWrap"),
+  sideSearchInput: document.getElementById("sideSearchInput"),
+  addProjectWrap: document.getElementById("addProjectWrap"),
+  addProjectInput: document.getElementById("addProjectInput"),
+  addProjectConfirmBtn: document.getElementById("addProjectConfirmBtn"),
+  sideRefreshBtn: document.getElementById("sideRefreshBtn"),
+  newThreadBtn: document.getElementById("newThreadBtn"),
+  sidebarList: document.getElementById("sidebarList"),
+  headerTitleText: document.getElementById("headerTitleText"),
+  headerProjectBadge: document.getElementById("headerProjectBadge"),
+  attachCtxBtn: document.getElementById("attachCtxBtn"),
+  syncBtn: document.getElementById("syncBtn"),
+  configToggleBtn: document.getElementById("configToggleBtn"),
+  configDrawer: document.getElementById("configDrawer"),
+  closeConfigBtn: document.getElementById("closeConfigBtn"),
+  titleInput: document.getElementById("titleInput"),
+  renameApplyBtn: document.getElementById("renameApplyBtn"),
+  extraConfigControls: document.getElementById("extraConfigControls"),
+  forkSessionBtn: document.getElementById("forkSessionBtn"),
+  deleteSessionBtn: document.getElementById("deleteSessionBtn"),
+  timelineScroll: document.getElementById("timelineScroll"),
+  timeline: document.getElementById("timeline"),
+  permBanner: document.getElementById("permBanner"),
+  permTitle: document.getElementById("permTitle"),
+  permDetail: document.getElementById("permDetail"),
+  permActions: document.getElementById("permActions"),
+  promptInput: document.getElementById("promptInput"),
+  slashBtn: document.getElementById("slashBtn"),
+  projectPickerBtn: document.getElementById("projectPickerBtn"),
+  projectPickerLabel: document.getElementById("projectPickerLabel"),
+  modePickerBtn: document.getElementById("modePickerBtn"),
+  modePickerLabel: document.getElementById("modePickerLabel"),
+  modelPickerBtn: document.getElementById("modelPickerBtn"),
+  modelPickerLabel: document.getElementById("modelPickerLabel"),
+  effortPickerBtn: document.getElementById("effortPickerBtn"),
+  effortPickerLabel: document.getElementById("effortPickerLabel"),
+  usageText: document.getElementById("usageText"),
+  stopBtn: document.getElementById("stopBtn"),
+  sendBtn: document.getElementById("sendBtn"),
+  popoverMenu: document.getElementById("popoverMenu"),
+  toast: document.getElementById("toast"),
+};
+
+const state = {
+  defaultCwd: "",
+  pluginRoot: "",
+  workspaceRoots: [],
+  selectedCwd: "",
+  userPickedCwd: false,
+  draftModeId: "workspace-write",
+  draftModelId: "",
+  draftEffort: "",
+  defaultConfigOptions: [],
+  sessions: [],
+  projectPrefs: {
+    pinnedProjects: [],
+    hiddenProjects: [],
+    collapsedProjects: [],
+    projectDefaults: {},
+  },
+  activeSessionId: null,
+  draftingNew: false,
+  session: null,
+  optimisticUserText: null,
+  filterText: "",
+  editingSessionId: null,
+  activePopoverKey: null,
+  slashHighlightIdx: 0,
+  menuSessionId: null,
+  runStartedAt: null,
+  runTimerInterval: null,
+  pollingTimer: null,
+  inFlightPoll: false,
+  connected: false,
+  canMessageHost: false,
+  canUpdateContext: false,
+  canOpenLinks: false,
+  lastRenderedSignature: "",
+  toastTimer: null,
+};
+
+const copyStore = new Map();
+let copySeq = 0;
+
+function registerCopyText(text) {
+  const id = `cp_${++copySeq}`;
+  copyStore.set(id, String(text ?? ""));
+  return id;
+}
+
+const app = new App({ name: "Codex", version: "1.0.0" }, {});
+
+function showToast(msg) {
+  el.toast.textContent = msg;
+  el.toast.classList.add("show");
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => {
+    el.toast.classList.remove("show");
+  }, 1900);
+}
+
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatInlineMarkdown(raw) {
+  return escapeHtml(raw)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a data-ext-link="$2">$1</a>');
+}
+
+function renderMarkdownLite(text) {
+  const src = String(text ?? "");
+  const parts = src.split(/```([a-zA-Z0-9_.-]*)\n([\s\S]*?)```/g);
+  let html = "";
+
+  for (let i = 0; i < parts.length; i += 3) {
+    const plain = parts[i] ?? "";
+    if (plain) {
+      const blocks = plain.split(/\n{2,}/);
+      for (const block of blocks) {
+        const lines = block.split("\n");
+        if (lines.length === 1 && /^---+$/.test(lines[0].trim())) {
+          html += "<hr>";
+        } else if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
+          const items = lines
+            .map((l) => `<li>${formatInlineMarkdown(l.replace(/^\s*[-*]\s+/, ""))}</li>`)
+            .join("");
+          html += `<ul>${items}</ul>`;
+        } else if (lines.every((l) => /^\s*\d+\.\s+/.test(l))) {
+          const items = lines
+            .map((l) => `<li>${formatInlineMarkdown(l.replace(/^\s*\d+\.\s+/, ""))}</li>`)
+            .join("");
+          html += `<ol>${items}</ol>`;
+        } else if (lines.length === 1 && /^#{1,3}\s+/.test(lines[0])) {
+          const m = lines[0].match(/^(#{1,3})\s+(.*)$/);
+          const tag = `h${m[1].length}`;
+          html += `<${tag}>${formatInlineMarkdown(m[2])}</${tag}>`;
+        } else if (lines.every((l) => /^>\s?/.test(l))) {
+          const quote = lines.map((l) => formatInlineMarkdown(l.replace(/^>\s?/, ""))).join("<br>");
+          html += `<blockquote>${quote}</blockquote>`;
+        } else {
+          html += `<p>${lines.map(formatInlineMarkdown).join("<br>")}</p>`;
+        }
+      }
+    }
+
+    if (i + 2 < parts.length) {
+      const lang = parts[i + 1] || "text";
+      const code = parts[i + 2];
+      const copyId = registerCopyText(code);
+      html += `
+        <div class="code-block">
+          <div class="code-head">
+            <span>${escapeHtml(lang)}</span>
+            <button type="button" class="mini-btn" data-copy-id="${copyId}">复制</button>
+          </div>
+          <pre><code>${escapeHtml(code)}</code></pre>
+        </div>
+      `;
+    }
+  }
+  return html || "<p></p>";
+}
+
+function renderDiffText(diffItem) {
+  const lines = [];
+  if (diffItem.path) {
+    lines.push(`<span class="diff-line-hdr">--- ${escapeHtml(diffItem.path)}</span>`);
+  }
+  if (diffItem.oldText) {
+    for (const l of String(diffItem.oldText).split("\n")) {
+      lines.push(`<span class="diff-line-del">- ${escapeHtml(l)}</span>`);
+    }
+  }
+  if (diffItem.newText) {
+    for (const l of String(diffItem.newText).split("\n")) {
+      lines.push(`<span class="diff-line-add">+ ${escapeHtml(l)}</span>`);
+    }
+  }
+  return lines.join("");
+}
+
+function flattenConfigOptions(opt) {
+  const flat = [];
+  for (const item of opt?.options || []) {
+    if (Array.isArray(item.options)) {
+      for (const sub of item.options) flat.push(sub);
+    } else {
+      flat.push(item);
+    }
+  }
+  return flat;
+}
+
+function folderBaseName(cwd) {
+  const parts = String(cwd || "").split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || cwd || "workspace";
+}
+
+function pathKey(p) {
+  return String(p || "").replace(/[\\/]+$/, "").toLowerCase();
+}
+
+function toFileUri(filePath) {
+  const normalized = String(filePath || "").replace(/\\/g, "/");
+  if (/^[A-Za-z]:\//.test(normalized)) {
+    return `file:///${normalized}`;
+  }
+  return `file://${normalized.startsWith("/") ? "" : "/"}${normalized}`;
+}
+
+function collectKnownProjects() {
+  const map = new Map();
+  const hiddenSet = new Set((state.projectPrefs.hiddenProjects || []).map(pathKey));
+  const pluginKey = state.pluginRoot ? pathKey(state.pluginRoot) : "";
+
+  const add = (cwd) => {
+    if (!cwd) return;
+    const key = pathKey(cwd);
+    if (!key || hiddenSet.has(key) || (pluginKey && key === pluginKey)) return;
+    if (!map.has(key)) map.set(key, cwd);
+  };
+
+  if (state.defaultCwd) add(state.defaultCwd);
+  for (const r of state.workspaceRoots || []) add(r);
+  for (const p of state.projectPrefs.pinnedProjects || []) add(p);
+  for (const s of state.sessions) {
+    if (s.cwd) add(s.cwd);
+  }
+  return Array.from(map.values());
+}
+
+function applyProjectDefaults(cwd) {
+  const map = state.projectPrefs.projectDefaults || {};
+  const matchedKey = Object.keys(map).find((k) => pathKey(k) === pathKey(cwd));
+  if (matchedKey) {
+    if (map[matchedKey]?.modeId) state.draftModeId = map[matchedKey].modeId;
+    if (map[matchedKey]?.modelId) state.draftModelId = map[matchedKey].modelId;
+    if (map[matchedKey]?.effort) state.draftEffort = map[matchedKey].effort;
+  }
+}
+
+const checkSvg = `<svg class="popover-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
+
+function closePopover() {
+  if (!state.activePopoverKey && !state.menuSessionId) return;
+  state.activePopoverKey = null;
+  state.menuSessionId = null;
+  el.popoverMenu.classList.remove("open");
+  el.popoverMenu.innerHTML = "";
+  renderSidebar();
+}
+
+function openPopover({ key, anchorEl, title, items, currentValue, preferUp = true, highlightIdx = -1 }) {
+  if (state.activePopoverKey === key && el.popoverMenu.classList.contains("open") && highlightIdx < 0) {
+    closePopover();
+    return;
+  }
+  state.activePopoverKey = key;
+  el.popoverMenu.innerHTML = "";
+
+  if (title) {
+    const t = document.createElement("div");
+    t.className = "popover-title";
+    t.textContent = title;
+    el.popoverMenu.appendChild(t);
+  }
+
+  let optionIdx = 0;
+  for (const item of items) {
+    if (item.separator) {
+      const sep = document.createElement("div");
+      sep.className = "popover-sep";
+      el.popoverMenu.appendChild(sep);
+      continue;
+    }
+    const idx = optionIdx++;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isActive =
+      currentValue !== undefined &&
+      (item.matchKey ? item.matchKey === pathKey(currentValue) : item.value === currentValue);
+    const isHl = idx === highlightIdx;
+    btn.className = `popover-item ${isActive ? "active" : ""} ${isHl ? "highlighted" : ""} ${item.danger ? "danger" : ""}`;
+
+    const main = document.createElement("div");
+    main.className = "popover-item-main";
+    const lbl = document.createElement("span");
+    lbl.className = "popover-item-label";
+    lbl.textContent = item.label;
+    main.appendChild(lbl);
+    if (item.sub) {
+      const sub = document.createElement("span");
+      sub.className = "popover-item-sub";
+      sub.textContent = item.sub;
+      main.appendChild(sub);
+    }
+    btn.appendChild(main);
+
+    if (isActive) {
+      const chk = document.createElement("span");
+      chk.innerHTML = checkSvg;
+      btn.appendChild(chk);
+    }
+
+    btn.onclick = async (ev) => {
+      ev.stopPropagation();
+      const keepOpen = await item.onSelect?.(btn);
+      if (!keepOpen) closePopover();
+    };
+    el.popoverMenu.appendChild(btn);
+  }
+
+  el.popoverMenu.classList.add("open");
+  const rect = anchorEl.getBoundingClientRect();
+  const menuW = Math.max(194, Math.min(280, el.popoverMenu.offsetWidth || 220));
+  const menuH = Math.min(280, el.popoverMenu.offsetHeight || 200);
+
+  let left = rect.left;
+  if (left + menuW > window.innerWidth - 10) {
+    left = Math.max(8, rect.right - menuW);
+  }
+  let top;
+  if (preferUp && rect.top - menuH - 8 > 8) {
+    top = rect.top - menuH - 6;
+  } else if (!preferUp && rect.bottom + menuH + 8 < window.innerHeight) {
+    top = rect.bottom + 6;
+  } else {
+    top = Math.max(8, Math.min(window.innerHeight - menuH - 8, rect.top - menuH - 6));
+  }
+
+  el.popoverMenu.style.left = `${left}px`;
+  el.popoverMenu.style.top = `${top}px`;
+}
+
+function updateRunTimer() {
+  if (state.runStartedAt && state.session?.status === "running") {
+    if (!state.runTimerInterval) {
+      state.runTimerInterval = setInterval(() => {
+        const span = document.getElementById("liveElapsed");
+        if (span && state.runStartedAt) {
+          const secs = Math.max(0, Math.floor((Date.now() - state.runStartedAt) / 1000));
+          span.textContent = ` · ${secs}s`;
+        }
+      }, 1000);
+    }
+  } else if (state.runTimerInterval) {
+    clearInterval(state.runTimerInterval);
+    state.runTimerInterval = null;
+  }
+}
+
+function applyServerSnapshot(payload) {
+  if (!payload || typeof payload !== "object") return;
+  if (payload.pluginRoot) {
+    state.pluginRoot = payload.pluginRoot;
+  }
+  if (Array.isArray(payload.workspaceRoots)) {
+    state.workspaceRoots = payload.workspaceRoots;
+  }
+  if (payload.defaultCwd) {
+    const prevDefault = state.defaultCwd;
+    state.defaultCwd = payload.defaultCwd;
+    if (!state.userPickedCwd || !state.selectedCwd || state.selectedCwd === prevDefault) {
+      state.selectedCwd = payload.defaultCwd;
+      applyProjectDefaults(state.selectedCwd);
+    }
+  }
+  if (Array.isArray(payload.defaultConfigOptions) && payload.defaultConfigOptions.length > 0) {
+    state.defaultConfigOptions = payload.defaultConfigOptions;
+  }
+  if (payload.projectPrefs) {
+    state.projectPrefs = payload.projectPrefs;
+  }
+  if (Array.isArray(payload.sessions)) {
+    state.sessions = payload.sessions;
+  }
+  if (!state.draftingNew) {
+    if (payload.activeSessionId !== undefined && !state.activeSessionId) {
+      state.activeSessionId = payload.activeSessionId;
+    }
+    if (payload.session !== undefined) {
+      state.session = payload.session;
+      if (payload.session?.sessionId) {
+        state.activeSessionId = payload.session.sessionId;
+        el.titleInput.value = payload.session.title || "";
+      }
+      if (payload.session?.status === "running" && !state.runStartedAt) {
+        state.runStartedAt = Date.now();
+      } else if (payload.session?.status !== "running") {
+        state.runStartedAt = null;
+      }
+    }
+  }
+  render();
+  updateRunTimer();
+  schedulePolling();
+}
+
+async function fetchSnapshot(
+  sessionId = state.activeSessionId,
+  { includeRemote = false, hydrate = false } = {},
+) {
+  if (!state.connected || state.inFlightPoll) return;
+  state.inFlightPoll = true;
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_snapshot",
+      arguments: {
+        ...(sessionId ? { sessionId } : {}),
+        ...(includeRemote ? { includeRemote: true } : {}),
+        ...(hydrate ? { hydrate: true } : {}),
+      },
+    });
+    if (res?.structuredContent) {
+      applyServerSnapshot(res.structuredContent);
+    }
+  } catch (err) {
+    showToast(err?.message || "拉取状态失败");
+  } finally {
+    state.inFlightPoll = false;
+  }
+}
+
+function schedulePolling() {
+  if (state.pollingTimer) {
+    clearTimeout(state.pollingTimer);
+    state.pollingTimer = null;
+  }
+  const st = state.session?.status;
+  if (st === "running" || st === "waiting_permission") {
+    state.pollingTimer = setTimeout(() => fetchSnapshot(state.activeSessionId), 300);
+  }
+}
+
+function renderSidebar() {
+  const query = state.filterText.trim().toLowerCase();
+  const collapsedSet = new Set((state.projectPrefs.collapsedProjects || []).map(pathKey));
+  const hiddenSet = new Set((state.projectPrefs.hiddenProjects || []).map(pathKey));
+  const pluginKey = state.pluginRoot ? pathKey(state.pluginRoot) : "";
+
+  const filteredSessions = state.sessions.filter((s) => {
+    if (!query) return true;
+    return (
+      String(s.title || "").toLowerCase().includes(query) ||
+      String(s.cwd || "").toLowerCase().includes(query)
+    );
+  });
+
+  const groups = new Map();
+  for (const cwd of collectKnownProjects()) {
+    const name = folderBaseName(cwd);
+    if (query && !name.toLowerCase().includes(query) && !cwd.toLowerCase().includes(query)) {
+      continue;
+    }
+    groups.set(pathKey(cwd), { cwd, items: [] });
+  }
+  for (const s of filteredSessions) {
+    const cwd = s.cwd || state.defaultCwd || "workspace";
+    const key = pathKey(cwd);
+    if (hiddenSet.has(key) || (pluginKey && key === pluginKey)) continue;
+    if (!groups.has(key)) groups.set(key, { cwd, items: [] });
+    groups.get(key).items.push(s);
+  }
+
+  const chevronDown = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>`;
+  const chevronRight = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
+  const folderSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`;
+  const plusSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>`;
+  const closeSvg = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`;
+  const dotsSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>`;
+
+  const renderThreadRow = (s, flat = false) => {
+    if (state.editingSessionId === s.sessionId) {
+      return `
+        <div class="thread-row active">
+          <input
+            type="text"
+            class="inline-rename-input ${flat ? "flat" : ""}"
+            data-inline-rename="${escapeHtml(s.sessionId)}"
+            value="${escapeHtml(s.title)}"
+          />
+        </div>
+      `;
+    }
+    const active = !state.draftingNew && s.sessionId === state.activeSessionId ? "active" : "";
+    const menuOpen = state.menuSessionId === s.sessionId ? "menu-open" : "";
+    const spinning =
+      s.status === "running" || s.status === "waiting_permission"
+        ? `<span class="thread-spinner"></span>`
+        : "";
+    return `
+      <div class="thread-row ${active} ${menuOpen}">
+        <button type="button" class="thread-btn ${flat ? "flat" : ""}" data-select-session="${escapeHtml(s.sessionId)}" title="${escapeHtml(s.title)}">
+          <span class="thread-title">${escapeHtml(s.title)}</span>
+          ${spinning}
+        </button>
+        <button type="button" class="icon-btn thread-more" data-thread-menu="${escapeHtml(s.sessionId)}" title="会话操作">${dotsSvg}</button>
+      </div>
+    `;
+  };
+
+  const projectBlocks = [];
+  for (const [key, group] of groups.entries()) {
+    const collapsed = collapsedSet.has(key);
+    const name = folderBaseName(group.cwd);
+    const selectedCls =
+      state.draftingNew && pathKey(state.selectedCwd) === key ? "selected-project" : "";
+    const rows = collapsed ? "" : group.items.slice(0, 8).map((s) => renderThreadRow(s, false)).join("");
+    projectBlocks.push(`
+      <div class="project-group">
+        <div class="project-row ${selectedCls}" data-toggle-project="${escapeHtml(group.cwd)}" title="${escapeHtml(group.cwd)}">
+          <div class="project-row-left">
+            ${collapsed ? chevronRight : chevronDown}
+            ${folderSvg}
+            <span class="project-name">${escapeHtml(name)}</span>
+          </div>
+          <div class="project-actions">
+            <button type="button" class="icon-btn" data-new-in-project="${escapeHtml(group.cwd)}" title="在此项目新建聊天">${plusSvg}</button>
+            <button type="button" class="icon-btn" data-remove-project="${escapeHtml(group.cwd)}" title="从项目栏隐藏">${closeSvg}</button>
+          </div>
+        </div>
+        ${rows}
+      </div>
+    `);
+  }
+
+  const recentRows = filteredSessions
+    .filter((s) => !(pluginKey && pathKey(s.cwd) === pluginKey))
+    .slice(0, 12)
+    .map((s) => renderThreadRow(s, true))
+    .join("");
+
+  el.sidebarList.innerHTML = `
+    <div class="side-section-head">
+      <span class="side-section-label">项目</span>
+      <button id="addProjectToggleBtn" type="button" class="icon-btn" title="添加项目目录">${plusSvg}</button>
+    </div>
+    ${projectBlocks.join("") || `<div class="hint" style="padding:4px 10px">暂无项目</div>`}
+    <div class="side-section-head">
+      <span class="side-section-label">最近</span>
+    </div>
+    ${recentRows || `<div class="hint" style="padding:4px 10px">暂无历史会话</div>`}
+  `;
+
+  if (state.editingSessionId) {
+    const input = el.sidebarList.querySelector("[data-inline-rename]");
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+      input.select();
+    }
+  }
+}
+
+function getActiveConfigValues() {
+  const s = state.session;
+  const isDraft = state.draftingNew || !s;
+  const configOpts = !isDraft
+    ? Array.isArray(s?.configOptions)
+      ? s.configOptions
+      : []
+    : state.defaultConfigOptions;
+
+  const modeOpt = configOpts.find((o) => o.id === "mode" || o.category === "mode") || null;
+  const modelOpt = configOpts.find((o) => o.id === "model" || o.category === "model") || null;
+  const effortOpt =
+    configOpts.find((o) => o.id === "reasoning_effort" || o.category === "thought_level") || null;
+
+  const currentMode = isDraft
+    ? state.draftModeId || modeOpt?.currentValue || "workspace-write"
+    : modeOpt?.currentValue || s?.modes?.currentModeId || state.draftModeId;
+
+  const currentModel = isDraft
+    ? state.draftModelId || modelOpt?.currentValue || ""
+    : modelOpt?.currentValue || s?.models?.currentModelId || "";
+
+  const currentEffort = isDraft
+    ? state.draftEffort || effortOpt?.currentValue || ""
+    : effortOpt?.currentValue || "";
+
+  return { isDraft, modeOpt, modelOpt, effortOpt, currentMode, currentModel, currentEffort };
+}
+
+function renderHeaderAndControls() {
+  const s = state.session;
+  const isDraft = state.draftingNew || !s;
+  const activeCwd = isDraft ? state.selectedCwd || state.defaultCwd : s.cwd;
+
+  el.headerTitleText.textContent = isDraft ? "新聊天" : s.title;
+  if (activeCwd) {
+    el.headerProjectBadge.style.display = "inline-block";
+    el.headerProjectBadge.textContent = folderBaseName(activeCwd);
+  } else {
+    el.headerProjectBadge.style.display = "none";
+  }
+
+  const st = s?.status || "idle";
+  const isRunning = !isDraft && (st === "running" || st === "waiting_permission");
+  el.stopBtn.style.display = isRunning ? "inline-flex" : "none";
+  el.promptInput.placeholder = isRunning
+    ? "运行中，输入内容可直接向 Codex 插话"
+    : "和 Codex 一起工作，输入 / 查看快捷命令";
+
+  // 严格按宿主能力显示/隐藏（如左侧全局视图没有关联对话，隐藏对话联动按钮）
+  el.syncBtn.style.display = state.canMessageHost ? "inline-flex" : "none";
+  el.syncBtn.disabled = isDraft;
+  el.attachCtxBtn.style.display = state.canUpdateContext ? "inline-flex" : "none";
+  el.attachCtxBtn.disabled = isDraft;
+
+  if (!isDraft && s?.usage?.used != null && s?.usage?.size) {
+    const pct = Math.round((s.usage.used / s.usage.size) * 100);
+    el.usageText.textContent = `${pct}%`;
+    el.usageText.title = `上下文占用 ${s.usage.used.toLocaleString()} / ${s.usage.size.toLocaleString()} tokens`;
+  } else {
+    el.usageText.textContent = "";
+    el.usageText.title = "";
+  }
+
+  if (isDraft) {
+    el.projectPickerBtn.style.display = "inline-flex";
+    el.projectPickerLabel.textContent = folderBaseName(activeCwd);
+  } else {
+    el.projectPickerBtn.style.display = "none";
+  }
+
+  const { modeOpt, modelOpt, effortOpt, currentMode, currentModel, currentEffort } =
+    getActiveConfigValues();
+  el.modePickerLabel.textContent = MODE_META[currentMode]?.label || currentMode || "帮我批准";
+
+  if (modelOpt && Array.isArray(modelOpt.options)) {
+    const found = flattenConfigOptions(modelOpt).find((o) => o.value === currentModel);
+    el.modelPickerBtn.style.display = "inline-flex";
+    el.modelPickerLabel.textContent = found?.name || currentModel || "Model";
+  } else {
+    el.modelPickerBtn.style.display = "none";
+  }
+
+  if (effortOpt && Array.isArray(effortOpt.options)) {
+    const found = flattenConfigOptions(effortOpt).find((o) => o.value === currentEffort);
+    el.effortPickerBtn.style.display = "inline-flex";
+    el.effortPickerLabel.textContent = found?.name || currentEffort || "";
+  } else {
+    el.effortPickerBtn.style.display = "none";
+  }
+}
+
+function renderConfigDrawer() {
+  const s = state.session;
+  const hasSession = Boolean(s && !state.draftingNew);
+  el.renameApplyBtn.disabled = !hasSession;
+  el.forkSessionBtn.disabled = !hasSession;
+  el.deleteSessionBtn.disabled = !hasSession;
+
+  const extra = [];
+  if (hasSession && Array.isArray(s.configOptions)) {
+    for (const opt of s.configOptions) {
+      if (
+        opt.id === "mode" ||
+        opt.category === "mode" ||
+        opt.id === "model" ||
+        opt.category === "model" ||
+        opt.id === "reasoning_effort" ||
+        opt.category === "thought_level" ||
+        !Array.isArray(opt.options)
+      ) {
+        continue;
+      }
+      const found = flattenConfigOptions(opt).find((o) => o.value === opt.currentValue);
+      extra.push(`
+        <div class="field-group">
+          <label>${escapeHtml(opt.name || opt.id)}</label>
+          <button type="button" class="picker-pill outlined" data-extra-picker="${escapeHtml(opt.id)}" style="max-width:100%;justify-content:space-between">
+            <span class="picker-pill-text">${escapeHtml(found?.name || opt.currentValue || "选择")}</span>
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </button>
+        </div>
+      `);
+    }
+  }
+  const html = extra.join("");
+  if (el.extraConfigControls.innerHTML !== html) {
+    el.extraConfigControls.innerHTML = html;
+  }
+}
+
+function toolKindIconSvg(kind) {
+  if (kind === "execute") {
+    return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>`;
+  }
+  if (kind === "edit" || kind === "delete" || kind === "move") {
+    return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>`;
+  }
+  if (kind === "search") {
+    return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>`;
+  }
+  return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>`;
+}
+
+function renderTimeline() {
+  const s = state.session;
+  const hasRealTimeline =
+    !state.draftingNew && s && Array.isArray(s.timeline) && s.timeline.length > 0;
+
+  if (!hasRealTimeline && !state.optimisticUserText) {
+    const cwdDisplay =
+      (!state.draftingNew && s?.cwd) || state.selectedCwd || state.defaultCwd || "当前工作区";
+    const folderName = folderBaseName(cwdDisplay);
+    const emptySig = `empty:${state.draftingNew ? "draft" : s?.sessionId || "none"}:${cwdDisplay}:${state.sessions.length}`;
+    if (state.lastRenderedSignature !== emptySig) {
+      state.lastRenderedSignature = emptySig;
+
+      const chipsHtml = STARTER_PROMPTS.map(
+        (p) =>
+          `<button type="button" class="starter-item" data-starter="${escapeHtml(p)}"><span>${escapeHtml(p)}</span><span class="hint">↗</span></button>`,
+      ).join("");
+
+      el.timeline.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-mark">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 17 10 11 4 5"></polyline>
+              <line x1="12" y1="19" x2="20" y2="19"></line>
+            </svg>
+          </div>
+          <h2>${s && !state.draftingNew ? escapeHtml(s.title) : "和 Codex 一起工作"}</h2>
+          <p class="empty-sub">默认与当前 Antigravity 对话共享工作区，随时协作与接力</p>
+          <div class="empty-project-row">
+            <button id="emptyProjectPickerBtn" type="button" class="picker-pill outlined" title="${escapeHtml(cwdDisplay)}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+              <span id="emptyProjectLabel" class="picker-pill-text">${escapeHtml(folderName)}</span>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </button>
+          </div>
+          <div class="starter-grid">${chipsHtml}</div>
+        </div>
+      `;
+    } else {
+      const lbl = document.getElementById("emptyProjectLabel");
+      if (lbl) lbl.textContent = folderName;
+    }
+    return;
+  }
+
+  const timelineItems = hasRealTimeline ? [...s.timeline] : [];
+  if (state.optimisticUserText) {
+    const lastUser = [...timelineItems].reverse().find((i) => i.kind === "user");
+    if (!lastUser || lastUser.text !== state.optimisticUserText) {
+      timelineItems.push({
+        id: "optimistic_user",
+        kind: "user",
+        author: "user",
+        text: state.optimisticUserText,
+      });
+    }
+  }
+
+  const isRunning = Boolean(state.optimisticUserText || s?.status === "running");
+  const sig = JSON.stringify([
+    s?.status || "optimistic",
+    s?.lastError || "",
+    state.optimisticUserText || "",
+    timelineItems.map((i) => [i.id, i.updatedAt, i.status, i.text?.length || 0]),
+  ]);
+  if (sig === state.lastRenderedSignature) return;
+  state.lastRenderedSignature = sig;
+
+  const nearBottom =
+    el.timelineScroll.scrollHeight - el.timelineScroll.scrollTop - el.timelineScroll.clientHeight < 72;
+
+  copyStore.clear();
+  copySeq = 0;
+
+  const chevronSvg = `<svg class="act-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
+  const copySvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+  const sendSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"></path><polyline points="16 6 12 2 8 6"></polyline><line x1="12" y1="2" x2="12" y2="15"></line></svg>`;
+
+  const html = timelineItems
+    .map((item) => {
+      if (item.kind === "user") {
+        const isModel = item.author === "model";
+        const cls = isModel ? "user-bubble from-model" : "user-bubble";
+        const metaParts = [];
+        if (isModel) metaParts.push(`<span class="tag-model">Antigravity</span>`);
+        if (item.steering) metaParts.push(`<span>插话</span>`);
+        return `
+          <div class="user-turn">
+            ${metaParts.length ? `<div class="user-meta">${metaParts.join(" · ")}</div>` : ""}
+            <div class="${cls}">${renderMarkdownLite(item.text)}</div>
+          </div>
+        `;
+      }
+      if (item.kind === "assistant") {
+        const copyId = registerCopyText(item.text);
+        return `
+          <div class="assistant-turn">
+            <div class="assistant-body">${renderMarkdownLite(item.text)}</div>
+            <div class="turn-actions">
+              <button type="button" class="mini-icon-btn" data-copy-id="${copyId}" title="复制">${copySvg}</button>
+              ${state.canMessageHost ? `<button type="button" class="mini-icon-btn" data-send-reply="${copyId}" title="发回 Antigravity 对话">${sendSvg}</button>` : ""}
+              ${item.streaming ? `<span class="hint">输出中…</span>` : ""}
+            </div>
+          </div>
+        `;
+      }
+      if (item.kind === "thought") {
+        return `
+          <details class="activity-row" ${item.streaming ? "open" : ""}>
+            <summary>
+              ${chevronSvg}
+              <span class="act-dot ${item.streaming ? "running" : "completed"}"></span>
+              <span class="act-title">${item.streaming ? "思考中…" : "已思考"}</span>
+            </summary>
+            <div class="activity-body">${escapeHtml(item.text)}</div>
+          </details>
+        `;
+      }
+      if (item.kind === "tool_call") {
+        const filePaths = new Set();
+        for (const loc of item.locations || []) {
+          if (loc?.path) filePaths.add(loc.path);
+        }
+        for (const c of item.content || []) {
+          if (c?.type === "diff" && c.path) filePaths.add(c.path);
+        }
+        const fileRow =
+          filePaths.size > 0
+            ? `<div class="file-link-row">${Array.from(filePaths)
+                .map(
+                  (p) =>
+                    `<button type="button" class="file-chip" data-open-file="${escapeHtml(p)}" title="${state.canMessageHost ? "在 Antigravity 中打开文件" : "复制文件路径"}">${escapeHtml(folderBaseName(p))}</button>`,
+                )
+                .join("")}</div>`
+            : "";
+
+        const parts = [];
+        if (item.rawInput) {
+          parts.push(
+            escapeHtml(
+              typeof item.rawInput === "string"
+                ? item.rawInput
+                : JSON.stringify(item.rawInput, null, 2),
+            ),
+          );
+        }
+        for (const c of item.content || []) {
+          if (c.type === "diff") parts.push(renderDiffText(c));
+          else if (c.type === "text") parts.push(escapeHtml(c.text));
+          else parts.push(escapeHtml(JSON.stringify(c)));
+        }
+        const kindTag = TOOL_KIND_LABELS[item.toolKind] || "";
+        const prefix = kindTag ? `[${kindTag}] ` : "";
+        return `
+          <details class="activity-row">
+            <summary>
+              ${chevronSvg}
+              <span class="act-dot ${escapeHtml(item.status || "pending")}"></span>
+              ${toolKindIconSvg(item.toolKind)}
+              <span class="act-title">${escapeHtml(prefix + item.title)}</span>
+            </summary>
+            <div class="activity-body">${fileRow}${parts.join("\n\n") || "无输出"}</div>
+          </details>
+        `;
+      }
+      if (item.kind === "plan") {
+        const entries = (item.entries || [])
+          .map((e) => {
+            const mark = e.status === "completed" ? "✓" : e.status === "in_progress" ? "●" : "○";
+            return `<div>${mark} ${escapeHtml(e.content)}</div>`;
+          })
+          .join("");
+        return `
+          <details class="activity-row" open>
+            <summary>
+              ${chevronSvg}
+              <span class="act-dot running"></span>
+              <span class="act-title">执行计划 (${(item.entries || []).length})</span>
+            </summary>
+            <div class="activity-body">${entries}</div>
+          </details>
+        `;
+      }
+      return "";
+    })
+    .join("");
+
+  const errorHtml =
+    s?.lastError && !isRunning
+      ? `<div class="error-card"><div class="error-card-msg">${escapeHtml(s.lastError)}</div><button type="button" class="btn danger" data-retry-last="1" style="height:26px;flex-shrink:0">重试</button></div>`
+      : "";
+
+  const elapsedSecs = state.runStartedAt
+    ? Math.max(0, Math.floor((Date.now() - state.runStartedAt) / 1000))
+    : 0;
+  const liveHtml = isRunning
+    ? `<div class="live-indicator"><span class="thread-spinner"></span><span>Codex 正在处理<span id="liveElapsed">${elapsedSecs > 0 ? ` · ${elapsedSecs}s` : ""}</span></span></div>`
+    : "";
+
+  el.timeline.innerHTML = html + errorHtml + liveHtml;
+  if (nearBottom) {
+    el.timelineScroll.scrollTop = el.timelineScroll.scrollHeight;
+  }
+}
+
+function renderPermissions() {
+  const perms = state.session?.pendingPermissions || [];
+  if (perms.length === 0) {
+    el.permBanner.classList.remove("open");
+    return;
+  }
+  const current = perms[0];
+  el.permBanner.classList.add("open");
+  el.permTitle.textContent = `需要批准 (${perms.length})：${current.toolCall?.title || current.toolCall?.kind || "操作"}`;
+  const detailObj = current.toolCall?.rawInput || current.toolCall?.locations || current.toolCall;
+  el.permDetail.textContent =
+    typeof detailObj === "string" ? detailObj : JSON.stringify(detailObj, null, 2);
+
+  el.permActions.innerHTML = "";
+  for (const opt of current.options || []) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = opt.name || opt.optionId;
+    btn.className =
+      opt.kind === "allow_once" || opt.kind === "allow_always"
+        ? "btn primary"
+        : opt.kind === "reject_once" || opt.kind === "reject_always"
+          ? "btn danger"
+          : "btn";
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        await app.callServerTool({
+          name: "codex_respond_permission",
+          arguments: { permissionId: current.permissionId, optionId: opt.optionId },
+        });
+        showToast("已提交审批");
+        await fetchSnapshot(state.activeSessionId);
+      } catch (err) {
+        showToast(err?.message || "审批失败");
+        btn.disabled = false;
+      }
+    };
+    el.permActions.appendChild(btn);
+  }
+}
+
+function render() {
+  renderSidebar();
+  renderHeaderAndControls();
+  renderConfigDrawer();
+  renderTimeline();
+  renderPermissions();
+}
+
+function setConfigOpen(open) {
+  el.configDrawer.classList.toggle("open", open);
+  el.configToggleBtn.classList.toggle("active", open);
+}
+
+function closeMobileSidebar() {
+  el.shell.classList.remove("sidebar-mobile-open");
+}
+
+function selectDraftProject(cwd, manual = true) {
+  state.userPickedCwd = manual;
+  state.selectedCwd = cwd;
+  applyProjectDefaults(cwd);
+  state.lastRenderedSignature = "";
+  render();
+}
+
+function startNewDraft(cwd = state.defaultCwd, manual = false) {
+  state.userPickedCwd = manual;
+  state.draftingNew = true;
+  state.activeSessionId = null;
+  state.session = null;
+  state.optimisticUserText = null;
+  state.selectedCwd = cwd || state.defaultCwd;
+  applyProjectDefaults(state.selectedCwd);
+  state.lastRenderedSignature = "";
+  setConfigOpen(false);
+  closeMobileSidebar();
+  render();
+  el.promptInput.focus();
+}
+
+function openProjectPopover(anchorEl, preferUp) {
+  const projects = collectKnownProjects();
+  const currentCwd = state.selectedCwd || state.defaultCwd;
+  const defKey = pathKey(state.defaultCwd);
+  const items = projects.map((cwd) => ({
+    value: cwd,
+    matchKey: pathKey(cwd),
+    label: folderBaseName(cwd) + (pathKey(cwd) === defKey ? " · 当前对话" : ""),
+    sub: cwd,
+    onSelect: () => selectDraftProject(cwd, true),
+  }));
+  items.push({ separator: true });
+  items.push({
+    value: "__add__",
+    label: "添加新项目目录…",
+    onSelect: () => {
+      if (window.innerWidth < 680) el.shell.classList.add("sidebar-mobile-open");
+      else el.shell.classList.remove("sidebar-collapsed");
+      el.addProjectWrap.classList.add("open");
+      el.addProjectInput.focus();
+    },
+  });
+
+  openPopover({
+    key: "project-picker",
+    anchorEl,
+    title: "选择工作项目",
+    items,
+    currentValue: currentCwd,
+    preferUp,
+  });
+}
+
+function openModePopover(anchorEl) {
+  const { modeOpt, currentMode } = getActiveConfigValues();
+  const s = state.session;
+  const rawModes =
+    !state.draftingNew && modeOpt?.options
+      ? flattenConfigOptions(modeOpt).map((o) => ({ value: o.value, name: o.name }))
+      : !state.draftingNew && s?.modes?.availableModes?.length
+        ? s.modes.availableModes.map((m) => ({ value: m.id, name: m.name }))
+        : Object.entries(MODE_META).map(([value, meta]) => ({ value, name: meta.label }));
+
+  const items = rawModes.map((m) => ({
+    value: m.value,
+    label: MODE_META[m.value]?.label || m.name || m.value,
+    sub: MODE_META[m.value]?.desc || "",
+    onSelect: async () => {
+      state.draftModeId = m.value;
+      if (!state.draftingNew && state.activeSessionId) {
+        await applyLiveConfig({ modeId: m.value });
+      } else {
+        renderHeaderAndControls();
+        if (state.selectedCwd || state.defaultCwd) {
+          try {
+            await app.callServerTool({
+              name: "codex_app_manage_project",
+              arguments: {
+                action: "set_defaults",
+                cwd: state.selectedCwd || state.defaultCwd,
+                defaults: { modeId: m.value },
+              },
+            });
+          } catch {
+            // 忽略默认值记录失败
+          }
+        }
+      }
+    },
+  }));
+
+  openPopover({
+    key: "mode-picker",
+    anchorEl,
+    title: "权限与执行模式",
+    items,
+    currentValue: currentMode,
+    preferUp: true,
+  });
+}
+
+function openConfigOptionPopover(key, anchorEl, opt, title, currentOverride) {
+  if (!opt) return;
+  const activeVal = currentOverride !== undefined ? currentOverride : opt.currentValue;
+  const items = flattenConfigOptions(opt).map((o) => ({
+    value: o.value,
+    label: o.name || o.value,
+    sub: o.description || "",
+    onSelect: async () => {
+      if (state.draftingNew || !state.activeSessionId) {
+        if (opt.id === "model" || opt.category === "model") state.draftModelId = o.value;
+        if (opt.id === "reasoning_effort" || opt.category === "thought_level") {
+          state.draftEffort = o.value;
+        }
+        renderHeaderAndControls();
+        if (state.selectedCwd || state.defaultCwd) {
+          const defaults = {};
+          if (opt.id === "model" || opt.category === "model") defaults.modelId = o.value;
+          if (opt.id === "reasoning_effort" || opt.category === "thought_level") {
+            defaults.effort = o.value;
+          }
+          if (Object.keys(defaults).length > 0) {
+            try {
+              await app.callServerTool({
+                name: "codex_app_manage_project",
+                arguments: {
+                  action: "set_defaults",
+                  cwd: state.selectedCwd || state.defaultCwd,
+                  defaults,
+                },
+              });
+            } catch {
+              // 忽略默认值记录失败
+            }
+          }
+        }
+      } else {
+        await applyLiveConfig({ configId: opt.id, value: o.value });
+      }
+    },
+  }));
+  openPopover({
+    key,
+    anchorEl,
+    title,
+    items,
+    currentValue: activeVal,
+    preferUp: true,
+  });
+}
+
+function getSlashCommands() {
+  const dynamic = state.session?.availableCommands;
+  if (Array.isArray(dynamic) && dynamic.length > 0) {
+    return dynamic.map((c) => ({
+      name: c.name,
+      description: c.description || "",
+    }));
+  }
+  return FALLBACK_SLASH_COMMANDS;
+}
+
+function getFilteredSlashCommands(queryText = "") {
+  const q = queryText.replace(/^\//, "").trim().toLowerCase();
+  return getSlashCommands().filter(
+    (c) => !q || c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q),
+  );
+}
+
+function openSlashPopover(anchorEl, filterQuery = "") {
+  const list = getFilteredSlashCommands(filterQuery);
+  if (list.length === 0) {
+    closePopover();
+    return;
+  }
+  if (state.slashHighlightIdx >= list.length) state.slashHighlightIdx = 0;
+
+  const items = list.map((c) => ({
+    value: `/${c.name}`,
+    label: `/${c.name}`,
+    sub: c.description,
+    onSelect: () => {
+      el.promptInput.value = `/${c.name} `;
+      el.promptInput.focus();
+    },
+  }));
+
+  openPopover({
+    key: "slash-picker",
+    anchorEl,
+    title: "Codex 斜杠命令",
+    items,
+    preferUp: true,
+    highlightIdx: state.slashHighlightIdx,
+  });
+}
+
+function openThreadContextMenu(sessionId, anchorEl) {
+  state.menuSessionId = sessionId;
+  renderSidebar();
+  let confirmDelete = false;
+  openPopover({
+    key: `thread:${sessionId}`,
+    anchorEl,
+    preferUp: false,
+    items: [
+      {
+        label: "重命名",
+        onSelect: () => {
+          state.editingSessionId = sessionId;
+          renderSidebar();
+        },
+      },
+      {
+        label: "分叉分支",
+        onSelect: () => performFork(sessionId),
+      },
+      { separator: true },
+      {
+        label: "彻底删除",
+        danger: true,
+        onSelect: async (btn) => {
+          if (!confirmDelete) {
+            confirmDelete = true;
+            const lbl = btn.querySelector(".popover-item-label");
+            if (lbl) lbl.textContent = "再次点击确认删除";
+            return true;
+          }
+          await performDelete(sessionId);
+          return false;
+        },
+      },
+    ],
+  });
+}
+
+async function commitInlineRename(sessionId, rawTitle) {
+  if (state.editingSessionId !== sessionId) return;
+  const s = state.sessions.find((x) => x.sessionId === sessionId);
+  const nextTitle = String(rawTitle || "").trim();
+  state.editingSessionId = null;
+  if (!nextTitle || nextTitle === s?.title) {
+    renderSidebar();
+    return;
+  }
+  try {
+    await app.callServerTool({
+      name: "codex_rename_session",
+      arguments: { sessionId, title: nextTitle },
+    });
+    showToast("已重命名");
+    await fetchSnapshot(state.activeSessionId);
+  } catch (err) {
+    showToast(err?.message || "重命名失败");
+    renderSidebar();
+  }
+}
+
+async function performFork(sessionId) {
+  try {
+    const res = await app.callServerTool({
+      name: "codex_fork_session",
+      arguments: { sessionId },
+    });
+    state.draftingNew = false;
+    if (res?.structuredContent?.session?.sessionId) {
+      state.activeSessionId = res.structuredContent.session.sessionId;
+    }
+    showToast("已创建分支会话");
+    await fetchSnapshot(state.activeSessionId);
+  } catch (err) {
+    showToast(err?.message || "分叉失败");
+  }
+}
+
+async function performDelete(sessionId) {
+  try {
+    await app.callServerTool({
+      name: "codex_app_delete_session",
+      arguments: { sessionId },
+    });
+    if (state.activeSessionId === sessionId) {
+      state.activeSessionId = null;
+      state.session = null;
+      state.lastRenderedSignature = "";
+    }
+    setConfigOpen(false);
+    showToast("已彻底删除");
+    await fetchSnapshot(state.activeSessionId);
+  } catch (err) {
+    showToast(err?.message || "删除失败");
+  }
+}
+
+async function applyLiveConfig(params) {
+  if (!state.activeSessionId) return;
+  try {
+    await app.callServerTool({
+      name: "codex_set_config",
+      arguments: { sessionId: state.activeSessionId, ...params },
+    });
+    showToast("已更新");
+    await fetchSnapshot(state.activeSessionId);
+  } catch (err) {
+    showToast(err?.message || "更新失败");
+  }
+}
+
+// 全局点击与 Esc
+document.addEventListener("click", (e) => {
+  if (
+    !e.target.closest("#popoverMenu") &&
+    !e.target.closest("#projectPickerBtn") &&
+    !e.target.closest("#emptyProjectPickerBtn") &&
+    !e.target.closest("#modePickerBtn") &&
+    !e.target.closest("#modelPickerBtn") &&
+    !e.target.closest("#effortPickerBtn") &&
+    !e.target.closest("#slashBtn") &&
+    !e.target.closest("[data-thread-menu]") &&
+    !e.target.closest("[data-extra-picker]")
+  ) {
+    closePopover();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    closePopover();
+    if (state.editingSessionId) {
+      state.editingSessionId = null;
+      renderSidebar();
+    }
+  }
+});
+
+el.sidebarToggleBtn.onclick = () => {
+  if (window.innerWidth < 680) {
+    el.shell.classList.toggle("sidebar-mobile-open");
+  } else {
+    el.shell.classList.toggle("sidebar-collapsed");
+  }
+};
+el.sideBackdrop.onclick = closeMobileSidebar;
+
+el.searchToggleBtn.onclick = () => {
+  el.addProjectWrap.classList.remove("open");
+  const open = el.sideSearchWrap.classList.toggle("open");
+  el.searchToggleBtn.classList.toggle("active", open);
+  if (open) el.sideSearchInput.focus();
+};
+
+el.sideSearchInput.oninput = () => {
+  state.filterText = el.sideSearchInput.value;
+  renderSidebar();
+};
+
+async function submitAddProject() {
+  const cwd = el.addProjectInput.value.trim();
+  if (!cwd) return;
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_manage_project",
+      arguments: { action: "add", cwd },
+    });
+    if (res?.structuredContent?.projectPrefs) {
+      state.projectPrefs = res.structuredContent.projectPrefs;
+    }
+    el.addProjectInput.value = "";
+    el.addProjectWrap.classList.remove("open");
+    selectDraftProject(cwd, true);
+    showToast("已添加项目");
+  } catch (err) {
+    showToast(err?.message || "添加项目失败");
+  }
+}
+
+el.addProjectConfirmBtn.onclick = submitAddProject;
+el.addProjectInput.onkeydown = (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    submitAddProject();
+  } else if (e.key === "Escape") {
+    el.addProjectWrap.classList.remove("open");
+  }
+};
+
+el.sideRefreshBtn.onclick = async () => {
+  if (!state.connected) {
+    showToast("正在连接服务...");
+    return;
+  }
+  await fetchSnapshot(state.activeSessionId, { includeRemote: true });
+  showToast("已同步 Codex 会话");
+};
+
+el.newThreadBtn.onclick = () => startNewDraft(state.defaultCwd, false);
+
+el.sidebarList.onkeydown = async (e) => {
+  const input = e.target.closest("[data-inline-rename]");
+  if (!input) return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    await commitInlineRename(input.getAttribute("data-inline-rename"), input.value);
+  } else if (e.key === "Escape") {
+    state.editingSessionId = null;
+    renderSidebar();
+  }
+};
+
+el.sidebarList.addEventListener("focusout", async (e) => {
+  const input = e.target.closest("[data-inline-rename]");
+  if (!input) return;
+  await commitInlineRename(input.getAttribute("data-inline-rename"), input.value);
+});
+
+el.sidebarList.onclick = async (e) => {
+  if (e.target.closest("[data-inline-rename]")) return;
+
+  if (e.target.closest("#addProjectToggleBtn")) {
+    el.sideSearchWrap.classList.remove("open");
+    el.searchToggleBtn.classList.remove("active");
+    const open = el.addProjectWrap.classList.toggle("open");
+    if (open) el.addProjectInput.focus();
+    return;
+  }
+
+  const newInProj = e.target.closest("[data-new-in-project]");
+  if (newInProj) {
+    e.stopPropagation();
+    startNewDraft(newInProj.getAttribute("data-new-in-project"), true);
+    return;
+  }
+
+  const removeProj = e.target.closest("[data-remove-project]");
+  if (removeProj) {
+    e.stopPropagation();
+    const cwd = removeProj.getAttribute("data-remove-project");
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_manage_project",
+        arguments: { action: "remove", cwd },
+      });
+      if (res?.structuredContent?.projectPrefs) {
+        state.projectPrefs = res.structuredContent.projectPrefs;
+      }
+      render();
+      showToast("已从项目栏隐藏");
+    } catch (err) {
+      showToast(err?.message || "操作失败");
+    }
+    return;
+  }
+
+  const toggleProj = e.target.closest("[data-toggle-project]");
+  if (toggleProj) {
+    const cwd = toggleProj.getAttribute("data-toggle-project");
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_manage_project",
+        arguments: { action: "toggle_collapse", cwd },
+      });
+      if (res?.structuredContent?.projectPrefs) {
+        state.projectPrefs = res.structuredContent.projectPrefs;
+      }
+      renderSidebar();
+    } catch {
+      // 忽略折叠失败
+    }
+    return;
+  }
+
+  const menuBtn = e.target.closest("[data-thread-menu]");
+  if (menuBtn) {
+    e.stopPropagation();
+    const sid = menuBtn.getAttribute("data-thread-menu");
+    openThreadContextMenu(sid, menuBtn);
+    return;
+  }
+
+  const selectBtn = e.target.closest("[data-select-session]");
+  if (selectBtn) {
+    const sessionId = selectBtn.getAttribute("data-select-session");
+    if (!sessionId) return;
+    state.draftingNew = false;
+    state.optimisticUserText = null;
+    state.activeSessionId = sessionId;
+    state.lastRenderedSignature = "";
+    closeMobileSidebar();
+    renderSidebar();
+    await fetchSnapshot(sessionId, { hydrate: true });
+  }
+};
+
+el.configToggleBtn.onclick = () => setConfigOpen(!el.configDrawer.classList.contains("open"));
+el.closeConfigBtn.onclick = () => setConfigOpen(false);
+
+el.renameApplyBtn.onclick = async () => {
+  if (!state.activeSessionId) return;
+  const title = el.titleInput.value.trim();
+  if (!title) return;
+  try {
+    await app.callServerTool({
+      name: "codex_rename_session",
+      arguments: { sessionId: state.activeSessionId, title },
+    });
+    showToast("已重命名");
+    await fetchSnapshot(state.activeSessionId);
+  } catch (err) {
+    showToast(err?.message || "重命名失败");
+  }
+};
+
+el.forkSessionBtn.onclick = () => state.activeSessionId && performFork(state.activeSessionId);
+
+let drawerDeleteArmed = false;
+el.deleteSessionBtn.onclick = async () => {
+  if (!state.activeSessionId) return;
+  if (!drawerDeleteArmed) {
+    drawerDeleteArmed = true;
+    el.deleteSessionBtn.textContent = "确认彻底删除？";
+    setTimeout(() => {
+      drawerDeleteArmed = false;
+      el.deleteSessionBtn.textContent = "彻底删除";
+    }, 3000);
+    return;
+  }
+  drawerDeleteArmed = false;
+  el.deleteSessionBtn.textContent = "彻底删除";
+  await performDelete(state.activeSessionId);
+};
+
+el.extraConfigControls.onclick = (e) => {
+  const btn = e.target.closest("[data-extra-picker]");
+  if (!btn || !state.session) return;
+  const id = btn.getAttribute("data-extra-picker");
+  const opt = (state.session.configOptions || []).find((o) => o.id === id);
+  openConfigOptionPopover(`extra:${id}`, btn, opt, opt?.name || id);
+};
+
+el.projectPickerBtn.onclick = (e) => {
+  e.stopPropagation();
+  openProjectPopover(el.projectPickerBtn, true);
+};
+
+el.modePickerBtn.onclick = (e) => {
+  e.stopPropagation();
+  openModePopover(el.modePickerBtn);
+};
+
+el.modelPickerBtn.onclick = (e) => {
+  e.stopPropagation();
+  const { modelOpt, currentModel } = getActiveConfigValues();
+  openConfigOptionPopover("model-picker", el.modelPickerBtn, modelOpt, "选择模型", currentModel);
+};
+
+el.effortPickerBtn.onclick = (e) => {
+  e.stopPropagation();
+  const { effortOpt, currentEffort } = getActiveConfigValues();
+  openConfigOptionPopover("effort-picker", el.effortPickerBtn, effortOpt, "推理强度", currentEffort);
+};
+
+el.slashBtn.onclick = (e) => {
+  e.stopPropagation();
+  state.slashHighlightIdx = 0;
+  openSlashPopover(el.slashBtn, "");
+};
+
+el.timeline.onclick = async (e) => {
+  const emptyProj = e.target.closest("#emptyProjectPickerBtn");
+  if (emptyProj) {
+    e.stopPropagation();
+    openProjectPopover(emptyProj, false);
+    return;
+  }
+
+  const retryBtn = e.target.closest("[data-retry-last]");
+  if (retryBtn && state.session) {
+    const lastUser = [...(state.session.timeline || [])].reverse().find((i) => i.kind === "user");
+    if (lastUser?.text) {
+      await submitPrompt(lastUser.text);
+    }
+    return;
+  }
+
+  const extLink = e.target.closest("[data-ext-link]");
+  if (extLink) {
+    const url = extLink.getAttribute("data-ext-link");
+    if (url && state.canOpenLinks) {
+      try {
+        await app.openLink({ url });
+      } catch {
+        // 忽略链接打开失败
+      }
+    }
+    return;
+  }
+
+  const openFileBtn = e.target.closest("[data-open-file]");
+  if (openFileBtn) {
+    const filePath = openFileBtn.getAttribute("data-open-file");
+    if (!filePath) return;
+    if (state.canMessageHost) {
+      try {
+        const res = await app.request(
+          {
+            method: "com.google.antigravity/toggle-aux-pane",
+            params: { tabType: "fileView", uri: toFileUri(filePath) },
+          },
+          z.object({ isError: z.boolean().optional() }).passthrough(),
+        );
+        if (!res?.isError) return;
+      } catch {
+        // 降级为复制路径
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(filePath);
+      showToast("已复制文件路径");
+    } catch {
+      showToast(filePath);
+    }
+    return;
+  }
+
+  const sendReplyBtn = e.target.closest("[data-send-reply]");
+  if (sendReplyBtn) {
+    const text = copyStore.get(sendReplyBtn.getAttribute("data-send-reply")) ?? "";
+    if (!text || !state.canMessageHost) return;
+    try {
+      await app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text: `[Codex 输出]\n\n${text}` }],
+      });
+      showToast("已发送到 Antigravity");
+    } catch (err) {
+      showToast(err?.message || "发送失败");
+    }
+    return;
+  }
+
+  const copyBtn = e.target.closest("[data-copy-id]");
+  if (copyBtn) {
+    const raw = copyStore.get(copyBtn.getAttribute("data-copy-id")) ?? "";
+    try {
+      await navigator.clipboard.writeText(raw);
+      if (copyBtn.classList.contains("mini-btn")) {
+        copyBtn.textContent = "已复制 ✓";
+        setTimeout(() => {
+          copyBtn.textContent = "复制";
+        }, 1200);
+      }
+      showToast("已复制");
+    } catch {
+      showToast("当前环境不支持复制");
+    }
+    return;
+  }
+
+  const starter = e.target.closest("[data-starter]");
+  if (starter) {
+    el.promptInput.value = starter.getAttribute("data-starter") || "";
+    el.promptInput.focus();
+  }
+};
+
+el.promptInput.oninput = () => {
+  const val = el.promptInput.value;
+  if (val.startsWith("/") && !val.includes(" ") && !val.includes("\n")) {
+    state.slashHighlightIdx = 0;
+    openSlashPopover(el.promptInput, val);
+  } else if (state.activePopoverKey === "slash-picker") {
+    closePopover();
+  }
+};
+
+async function submitPrompt(overrideText) {
+  const text = (typeof overrideText === "string" ? overrideText : el.promptInput.value).trim();
+  if (!text) return;
+  if (!state.connected) {
+    showToast("尚未连接到 MCP 宿主");
+    return;
+  }
+  closePopover();
+  if (typeof overrideText !== "string") {
+    el.promptInput.value = "";
+  }
+
+  const isRunning =
+    !state.draftingNew &&
+    (state.session?.status === "running" || state.session?.status === "waiting_permission");
+
+  state.optimisticUserText = text;
+  if (!state.runStartedAt) state.runStartedAt = Date.now();
+  renderTimeline();
+  updateRunTimer();
+
+  try {
+    if (isRunning && state.activeSessionId) {
+      await app.callServerTool({
+        name: "codex_app_steer",
+        arguments: { sessionId: state.activeSessionId, prompt: text },
+      });
+      showToast("已发送插话");
+    } else {
+      let targetId = state.draftingNew ? null : state.activeSessionId;
+      if (!targetId) {
+        const targetCwd = state.selectedCwd || state.defaultCwd || undefined;
+        const created = await app.callServerTool({
+          name: "codex_start_session",
+          arguments: {
+            cwd: targetCwd,
+            title: text.slice(0, 28),
+            modeId: state.draftModeId || undefined,
+            modelId: state.draftModelId || undefined,
+            effort: state.draftEffort || undefined,
+            createdBy: "user",
+          },
+        });
+        targetId = created?.structuredContent?.session?.sessionId || null;
+        state.draftingNew = false;
+      }
+      const res = await app.callServerTool({
+        name: "codex_send_prompt",
+        arguments: {
+          sessionId: targetId || undefined,
+          prompt: text,
+          author: "user",
+          wait: false,
+        },
+      });
+      if (res?.structuredContent?.sessionId) {
+        state.activeSessionId = res.structuredContent.sessionId;
+      }
+    }
+    state.optimisticUserText = null;
+    await fetchSnapshot(state.activeSessionId);
+  } catch (err) {
+    state.optimisticUserText = null;
+    state.runStartedAt = null;
+    updateRunTimer();
+    renderTimeline();
+    showToast(err?.message || "发送失败");
+  }
+}
+
+el.sendBtn.onclick = () => submitPrompt();
+el.promptInput.onkeydown = (e) => {
+  if (state.activePopoverKey === "slash-picker" && el.popoverMenu.classList.contains("open")) {
+    const list = getFilteredSlashCommands(el.promptInput.value);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.slashHighlightIdx = (state.slashHighlightIdx + 1) % list.length;
+      openSlashPopover(el.promptInput, el.promptInput.value);
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.slashHighlightIdx = (state.slashHighlightIdx - 1 + list.length) % list.length;
+      openSlashPopover(el.promptInput, el.promptInput.value);
+      return;
+    }
+    if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+      e.preventDefault();
+      const chosen = list[state.slashHighlightIdx] || list[0];
+      if (chosen) {
+        el.promptInput.value = `/${chosen.name} `;
+        closePopover();
+      }
+      return;
+    }
+  }
+
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    submitPrompt();
+  }
+};
+
+el.stopBtn.onclick = async () => {
+  if (!state.activeSessionId) return;
+  try {
+    await app.callServerTool({
+      name: "codex_cancel",
+      arguments: { sessionId: state.activeSessionId },
+    });
+    showToast("已停止");
+    await fetchSnapshot(state.activeSessionId);
+  } catch (err) {
+    showToast(err?.message || "停止失败");
+  }
+};
+
+el.attachCtxBtn.onclick = async () => {
+  if (!state.canUpdateContext || !state.session) return;
+  const latest = [...(state.session.timeline || [])]
+    .reverse()
+    .find((i) => i.kind === "assistant")?.text;
+  const text = latest
+    ? `Codex 会话「${state.session.title}」最新结论：\n${latest}`
+    : `当前关联 Codex 会话：${state.session.title} (${state.session.sessionId})`;
+  try {
+    await app.updateModelContext({
+      content: [{ type: "text", text }],
+    });
+    showToast("已附加为下次发送上下文");
+  } catch (err) {
+    showToast(err?.message || "附加上下文失败");
+  }
+};
+
+el.syncBtn.onclick = async () => {
+  if (!state.canMessageHost || !state.session) return;
+  const latest = [...(state.session.timeline || [])]
+    .reverse()
+    .find((i) => i.kind === "assistant")?.text;
+  const body = latest
+    ? `[Codex 会话 ${state.session.title} (${state.session.sessionId}) 最新输出]\n\n${latest}`
+    : `请查看我在 Codex 会话 ${state.session.sessionId} 中的最新操作进展（调用 codex_get_session 获取详情）。`;
+  try {
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: body }],
+    });
+    showToast("已发送到 Antigravity");
+  } catch (err) {
+    showToast(err?.message || "同步失败");
+  }
+};
+
+render();
+
+app.ontoolresult = (result) => {
+  if (result?.structuredContent) {
+    applyServerSnapshot(result.structuredContent);
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+(async () => {
+  try {
+    await app.connect();
+    state.connected = true;
+    const ctx = app.getHostContext();
+    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    const caps = app.getHostCapabilities();
+    state.canMessageHost = Boolean(caps?.message);
+    state.canUpdateContext = Boolean(caps?.updateModelContext);
+    state.canOpenLinks = Boolean(caps?.openLinks);
+    await fetchSnapshot(state.activeSessionId, { includeRemote: true, hydrate: true });
+  } catch (err) {
+    showToast(err?.message || "连接宿主失败");
+  }
+})();
