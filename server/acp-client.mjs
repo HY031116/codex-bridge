@@ -1,5 +1,5 @@
 // ACP 客户端管理器：负责启动并维护 codex-acp 子进程、共享会话池、事件流归并以及权限审批队列。
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -47,13 +47,48 @@ export function resolveCodexAcpLaunch() {
 }
 
 /**
- * 当 codex-acp 自带的可选平台二进制缺失时，回退解析全局已安装的 codex 可执行文件。
+ * 解析 codex --version 输出中的主次修订号，用于在多份本机二进制中选出最新版。
+ */
+function readCodexBinaryVersion(exePath) {
+  try {
+    const out = execFileSync(exePath, ["--version"], {
+      encoding: "utf-8",
+      timeout: 2500,
+      windowsHide: true,
+    });
+    const m = out.match(/(\d+)\.(\d+)\.(\d+)/);
+    if (m) {
+      return [Number(m[1]), Number(m[2]), Number(m[3])];
+    }
+  } catch {
+    // 读取版本失败时返回 [0, 0, 0]
+  }
+  return [0, 0, 0];
+}
+
+/**
+ * 比较两个三段式版本号元组。
+ */
+function compareSemverTuple(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+/**
+ * 扫描本机可用的 codex 可执行文件（包含 codex-acp 内置、全局 npm 与 Codex 桌面端），优先选用最高版本。
  */
 export function resolveCodexBinaryPath() {
   if (process.env.CODEX_PATH) return process.env.CODEX_PATH;
+  if (process.platform !== "win32") return undefined;
+
   const appData = process.env.APPDATA || "";
-  if (process.platform === "win32" && appData) {
-    const bundledWin = path.join(
+  const localAppData = process.env.LOCALAPPDATA || "";
+  const candidates = [];
+
+  if (appData) {
+    const bundledExe = path.join(
       appData,
       "npm",
       "node_modules",
@@ -62,26 +97,62 @@ export function resolveCodexBinaryPath() {
       "node_modules",
       "@openai",
       "codex-win32-x64",
+      "vendor",
+      "x86_64-pc-windows-msvc",
+      "bin",
+      "codex.exe",
     );
-    if (!fs.existsSync(bundledWin)) {
-      const globalExe = path.join(
-        appData,
-        "npm",
-        "node_modules",
-        "@openai",
-        "codex",
-        "node_modules",
-        "@openai",
-        "codex-win32-x64",
-        "vendor",
-        "x86_64-pc-windows-msvc",
-        "bin",
-        "codex.exe",
-      );
-      if (fs.existsSync(globalExe)) return globalExe;
+    if (fs.existsSync(bundledExe)) candidates.push(bundledExe);
+
+    const globalExe = path.join(
+      appData,
+      "npm",
+      "node_modules",
+      "@openai",
+      "codex",
+      "node_modules",
+      "@openai",
+      "codex-win32-x64",
+      "vendor",
+      "x86_64-pc-windows-msvc",
+      "bin",
+      "codex.exe",
+    );
+    if (fs.existsSync(globalExe)) candidates.push(globalExe);
+  }
+
+  if (localAppData) {
+    const desktopBinRoot = path.join(localAppData, "OpenAI", "Codex", "bin");
+    try {
+      for (const entry of fs.readdirSync(desktopBinRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const exe = path.join(desktopBinRoot, entry.name, "codex.exe");
+        if (fs.existsSync(exe)) candidates.push(exe);
+      }
+    } catch {
+      // 未安装 Codex 桌面端时忽略
     }
   }
-  return undefined;
+
+  if (candidates.length === 0) return undefined;
+  if (candidates.length === 1) return candidates[0];
+
+  let best = candidates[0];
+  let bestVer = readCodexBinaryVersion(best);
+  let bestMtime = fs.statSync(best).mtimeMs;
+
+  for (let i = 1; i < candidates.length; i++) {
+    const cur = candidates[i];
+    const curVer = readCodexBinaryVersion(cur);
+    const curMtime = fs.statSync(cur).mtimeMs;
+    const cmp = compareSemverTuple(curVer, bestVer);
+    if (cmp > 0 || (cmp === 0 && curMtime > bestMtime)) {
+      best = cur;
+      bestVer = curVer;
+      bestMtime = curMtime;
+    }
+  }
+  return best;
 }
 
 /**
@@ -163,6 +234,7 @@ export class CodexAcpBridge {
     this.loadedIndex = false;
     this.cachedConfigOptions = [];
     this.cachedModes = null;
+    this.optionsRefreshedThisRun = false;
   }
 
   /**
@@ -800,10 +872,11 @@ export class CodexAcpBridge {
   }
 
   /**
-   * 查询新建会话可用的默认模型、推理强度与模式选项（无需先建会话）。
+   * 查询新建会话可用的默认模型、推理强度与模式选项（每次进程启动首轮或强制刷新时向 codex-acp 实时拉取）。
    */
-  async getSessionOptions({ cwd } = {}) {
-    if (this.cachedConfigOptions.length > 0) {
+  async getSessionOptions({ cwd, forceRefresh = false } = {}) {
+    await this.loadPersistedIndex();
+    if (!forceRefresh && this.optionsRefreshedThisRun && this.cachedConfigOptions.length > 0) {
       return {
         configOptions: structuredClone(this.cachedConfigOptions),
         modes: this.cachedModes ? structuredClone(this.cachedModes) : null,
@@ -811,17 +884,18 @@ export class CodexAcpBridge {
     }
     try {
       const conn = await this.ensureConnected();
-      const resolvedCwd = path.resolve(cwd || this.defaultCwd);
+      const resolvedCwd = normalizeWorkspacePath(cwd || this.defaultCwd);
       const resp = await conn.agent.request("session/options", { cwd: resolvedCwd });
       if (Array.isArray(resp?.configOptions) && resp.configOptions.length > 0) {
         this.cachedConfigOptions = structuredClone(resp.configOptions);
+        this.optionsRefreshedThisRun = true;
       }
       if (resp?.modes) {
         this.cachedModes = structuredClone(resp.modes);
       }
       await this.saveOptionsCache();
     } catch {
-      // 测试 mock 或旧版代理不支持 session/options 时安全回退
+      // 测试 mock 或离线场景回退使用本地选项缓存
     }
     return {
       configOptions: structuredClone(this.cachedConfigOptions),
