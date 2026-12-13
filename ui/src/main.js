@@ -135,6 +135,7 @@ const state = {
   codexBinaryVersion: null,
   rateLimits: null,
   rateLimitsLoading: false,
+  backendNeedsReload: false,
   reconnecting: false,
   canMessageHost: false,
   canUpdateContext: false,
@@ -1133,7 +1134,13 @@ function renderQuotaDisplay() {
       el.sideQuota.style.display = "flex";
       if (el.quotaPlanBadge) el.quotaPlanBadge.style.display = "none";
       if (el.quotaRows) {
-        el.quotaRows.innerHTML = `<div class="hint">${state.rateLimitsLoading ? "正在获取额度…" : "暂无额度数据（点击右上刷新）"}</div>`;
+        el.quotaRows.innerHTML = `<div class="hint">${
+          state.rateLimitsLoading
+            ? "正在获取额度…"
+            : state.backendNeedsReload
+              ? "需重载插件以启用额度读取"
+              : "暂无额度数据（点击右上刷新）"
+        }</div>`;
       }
     } else {
       el.sideQuota.style.display = "flex";
@@ -1650,20 +1657,47 @@ el.addProjectInput.onkeydown = (e) => {
   }
 };
 
+function isToolNotFoundError(err) {
+  const msg = String(err?.message || err || "");
+  return /not found|permission_denied/i.test(msg);
+}
+
 async function refreshQuota({ forceRefresh = true, silent = false } = {}) {
   if (!state.connected || state.rateLimitsLoading) return;
   state.rateLimitsLoading = true;
   renderQuotaDisplay();
   try {
-    const res = await app.callServerTool({
-      name: "codex_app_rate_limits",
-      arguments: { forceRefresh },
-    });
+    let res;
+    try {
+      res = await app.callServerTool({
+        name: "codex_app_rate_limits",
+        arguments: { forceRefresh },
+      });
+      state.backendNeedsReload = false;
+    } catch (err) {
+      if (!isToolNotFoundError(err)) throw err;
+      // 兼容尚未重启重载的旧 MCP Server 进程：回退尝试 codex_app_snapshot
+      res = await app.callServerTool({
+        name: "codex_app_snapshot",
+        arguments: {
+          ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
+          includeRemote: true,
+          refreshRateLimits: true,
+        },
+      });
+      if (res?.structuredContent?.rateLimits === undefined) {
+        state.backendNeedsReload = true;
+      }
+    }
     if (res?.structuredContent) {
       applyServerSnapshot(res.structuredContent);
     }
     if (!silent) {
-      showToast(state.rateLimits ? "已刷新 Codex 额度" : "暂未获取到额度信息");
+      if (state.backendNeedsReload) {
+        showToast("后台服务尚未更新，请在插件管理中重载 codex-bridge");
+      } else {
+        showToast(state.rateLimits ? "已刷新 Codex 额度" : "暂未获取到额度信息");
+      }
     }
   } catch (err) {
     if (!silent) showToast(err?.message || "刷新额度失败");
@@ -1695,15 +1729,36 @@ el.reconnectBtn.onclick = async () => {
   state.reconnecting = true;
   renderAccountFooter();
   try {
-    const res = await app.callServerTool({
-      name: "codex_app_reconnect",
-      arguments: state.activeSessionId ? { sessionId: state.activeSessionId } : {},
-    });
+    let res;
+    try {
+      res = await app.callServerTool({
+        name: "codex_app_reconnect",
+        arguments: state.activeSessionId ? { sessionId: state.activeSessionId } : {},
+      });
+      state.backendNeedsReload = false;
+    } catch (err) {
+      if (!isToolNotFoundError(err)) throw err;
+      res = await app.callServerTool({
+        name: "codex_app_snapshot",
+        arguments: {
+          ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
+          includeRemote: true,
+          reconnect: true,
+        },
+      });
+      if (res?.structuredContent?.authStatus === undefined) {
+        state.backendNeedsReload = true;
+      }
+    }
     if (res?.structuredContent) {
       applyServerSnapshot(res.structuredContent);
     }
-    const label = state.authStatus?.label ? `（${state.authStatus.label}）` : "";
-    showToast(`已重连 Codex${label}`);
+    if (state.backendNeedsReload) {
+      showToast("请在插件管理中重载 codex-bridge 以启用重连");
+    } else {
+      const label = state.authStatus?.label ? `（${state.authStatus.label}）` : "";
+      showToast(`已重连 Codex${label}`);
+    }
   } catch (err) {
     showToast(err?.message || "重连失败");
   } finally {

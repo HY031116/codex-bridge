@@ -670,17 +670,26 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         sessionId: z.string().optional(),
         includeRemote: z.boolean().optional(),
         hydrate: z.boolean().optional(),
+        refreshRateLimits: z.boolean().optional(),
+        reconnect: z.boolean().optional(),
       }),
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ sessionId, includeRemote, hydrate } = {}) => {
+    async ({ sessionId, includeRemote, hydrate, refreshRateLimits, reconnect } = {}) => {
       const ws = await resolveWorkspaceContext();
+      if (reconnect) {
+        await activeBridge.reconnect({ cwd: ws.defaultCwd, refreshOptions: true });
+      }
       const opts = await activeBridge.getSessionOptions({
         cwd: ws.defaultCwd,
         forceRefresh: Boolean(includeRemote),
       });
-      const list = await activeBridge.listSessions({ includeRemote: Boolean(includeRemote) });
-      activeBridge.refreshRateLimitsInBackground({ forceRefresh: Boolean(includeRemote) });
+      const list = await activeBridge.listSessions({ includeRemote: Boolean(includeRemote || reconnect) });
+      if (refreshRateLimits) {
+        await activeBridge.getRateLimits({ forceRefresh: true });
+      } else {
+        activeBridge.refreshRateLimitsInBackground({ forceRefresh: Boolean(includeRemote) });
+      }
       const targetId = sessionId || list.activeSessionId;
       const session = targetId
         ? await activeBridge.getSessionSnapshot(targetId, {
