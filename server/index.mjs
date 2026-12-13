@@ -373,7 +373,18 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         "Send a prompt to a shared Codex session (or auto-create one if none is active). Defaults to non-blocking async dispatch and returns a waitCommand for event-driven wakeup.",
       inputSchema: z.object({
         sessionId: z.string().optional().describe("Target session ID; defaults to active session or creates one"),
-        prompt: z.string().min(1).describe("Instruction or question for Codex"),
+        prompt: z.string().optional().default("").describe("Instruction or question for Codex"),
+        images: z
+          .array(
+            z.object({
+              name: z.string().optional(),
+              mimeType: z.string().optional(),
+              data: z.string().optional(),
+              dataUrl: z.string().optional(),
+            }),
+          )
+          .optional()
+          .describe("Optional pasted or attached images for Codex"),
         author: z.enum(["model", "user"]).optional().describe("Who sent this prompt"),
         wait: z
           .boolean()
@@ -410,7 +421,8 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
 
       const result = await activeBridge.sendPrompt({
         sessionId: targetSessionId,
-        prompt: args.prompt,
+        prompt: args.prompt || "",
+        images: args.images || [],
         author: args.author || "model",
         wait: args.wait ?? false,
         timeoutMs: args.timeoutMs ?? 120000,
@@ -738,12 +750,27 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       description: "Send mid-turn steering input from the Codex UI.",
       inputSchema: z.object({
         sessionId: z.string(),
-        prompt: z.string().min(1),
+        prompt: z.string().optional().default(""),
+        images: z
+          .array(
+            z.object({
+              name: z.string().optional(),
+              mimeType: z.string().optional(),
+              data: z.string().optional(),
+              dataUrl: z.string().optional(),
+            }),
+          )
+          .optional(),
       }),
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ sessionId, prompt }) => {
-      const res = await activeBridge.steerSession({ sessionId, prompt, author: "user" });
+    async ({ sessionId, prompt, images }) => {
+      const res = await activeBridge.steerSession({
+        sessionId,
+        prompt: prompt || "",
+        images: images || [],
+        author: "user",
+      });
       return okResult("ok", res);
     },
   );

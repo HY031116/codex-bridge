@@ -29,6 +29,7 @@ function createInMemoryAcpHarness({ requirePermission = false } = {}) {
   };
 
   let steeredText = null;
+  let lastPromptBlocks = null;
   let currentMode = "workspace-write";
   let cancelled = false;
 
@@ -81,7 +82,8 @@ function createInMemoryAcpHarness({ requirePermission = false } = {}) {
   });
 
   mockAgent.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
-    const promptText = ctx.params.prompt.map((b) => b.text).join("");
+    lastPromptBlocks = ctx.params.prompt;
+    const promptText = ctx.params.prompt.map((b) => b.text || "").join("");
     await ctx.client.notify(CLIENT_METHODS.session_update, {
       sessionId: ctx.params.sessionId,
       update: {
@@ -173,6 +175,7 @@ function createInMemoryAcpHarness({ requirePermission = false } = {}) {
       stream: clientStream,
       dispose: () => agentConn.close(),
     }),
+    getLastPromptBlocks: () => lastPromptBlocks,
   };
 }
 
@@ -733,6 +736,70 @@ test("CodexAcpBridge 支持独立插件设置持久化及隐藏目录与项目�
     } finally {
       await bridge2.close();
     }
+  } finally {
+    await bridge.close();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("CodexAcpBridge 支持图片附件透传与 watches 活跃联动状态探测", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-img-watch-"));
+  const harness = createInMemoryAcpHarness();
+  const bridge = new CodexAcpBridge({
+    dataDir,
+    defaultCwd: process.cwd(),
+    createStream: harness.createStream,
+  });
+
+  try {
+    const created = await bridge.startSession({ cwd: process.cwd(), title: "图片与监听测试" });
+    const sessionId = created.sessionId;
+
+    // 1. 测试图片 dataUrl 规范化后透传给 ACP session/prompt 并写入时间线
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    await bridge.sendPrompt({
+      sessionId,
+      prompt: "",
+      images: [{ name: "pixel.png", dataUrl: `data:image/png;base64,${pngBase64}` }],
+      wait: true,
+    });
+
+    const blocks = harness.getLastPromptBlocks();
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[0].type, "text");
+    assert.equal(blocks[1].type, "image");
+    assert.equal(blocks[1].mimeType, "image/png");
+    assert.equal(blocks[1].data, pngBase64);
+
+    const snap = await bridge.getSessionSnapshot(sessionId);
+    const userItem = snap.timeline.find((i) => i.kind === "user");
+    assert.equal(userItem.images.length, 1);
+    assert.equal(userItem.images[0].name, "pixel.png");
+
+    // 2. 测试 watches 存活进程探测与死锁清理
+    const watchDir = path.join(dataDir, "watches");
+    await fs.mkdir(watchDir, { recursive: true });
+    await fs.writeFile(
+      path.join(watchDir, "alive.json"),
+      JSON.stringify({ pid: process.pid, sessions: [sessionId] }),
+      "utf-8",
+    );
+    await fs.writeFile(
+      path.join(watchDir, "dead.json"),
+      JSON.stringify({ pid: 999999, sessions: ["sess_dead"] }),
+      "utf-8",
+    );
+
+    const snapWatched = await bridge.getSessionSnapshot(sessionId);
+    assert.equal(snapWatched.watchedByHost, true);
+
+    const listWatched = await bridge.listSessions();
+    const listed = listWatched.sessions.find((s) => s.sessionId === sessionId);
+    assert.equal(listed.watchedByHost, true);
+
+    // 无效 PID 锁文件应被自动清理
+    const remainingWatches = await fs.readdir(watchDir);
+    assert.deepEqual(remainingWatches, ["alive.json"]);
   } finally {
     await bridge.close();
     await fs.rm(dataDir, { recursive: true, force: true });

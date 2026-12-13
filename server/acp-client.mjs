@@ -26,6 +26,47 @@ function normalizeWorkspacePath(p) {
 }
 
 /**
+ * 规范化附带图片列表（提取 base64 与 mimeType，过滤非法数据并限制数量）。
+ */
+function normalizeImageAttachments(images = []) {
+  if (!Array.isArray(images)) return [];
+  const out = [];
+  for (const img of images) {
+    if (!img || typeof img !== "object") continue;
+    let mimeType = typeof img.mimeType === "string" ? img.mimeType.trim() : "";
+    let data = typeof img.data === "string" ? img.data.trim() : "";
+    if ((!data || !mimeType) && typeof img.dataUrl === "string") {
+      const m = img.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
+      if (m) {
+        mimeType = m[1];
+        data = m[2];
+      }
+    }
+    if (!mimeType.startsWith("image/") || !data) continue;
+    out.push({
+      name: typeof img.name === "string" ? img.name.slice(0, 80) : `image_${out.length + 1}.png`,
+      mimeType,
+      data,
+    });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+/**
+ * 构造发送给 ACP session/prompt 或 _session/steering 的多模态内容块。
+ */
+function buildPromptBlocks(prompt, images = []) {
+  const blocks = [];
+  const text = String(prompt ?? "").trim();
+  blocks.push({ type: "text", text: text || "请查看附带图片。" });
+  for (const img of images) {
+    blocks.push({ type: "image", data: img.data, mimeType: img.mimeType });
+  }
+  return blocks;
+}
+
+/**
  * 解析本机可用的 codex-acp 入口脚本或可执行文件。
  */
 export function resolveCodexAcpLaunch() {
@@ -769,6 +810,51 @@ export class CodexAcpBridge {
   getTurnEventFilePath(sessionId) {
     if (!this.dataDir || !sessionId) return null;
     return path.join(this.dataDir, "events", toSafeEventFileName(sessionId));
+  }
+
+  /**
+   * 扫描 watches 目录中仍在存活的 wait-turn 监听进程，返回正在被主对话联动的会话集合。
+   */
+  async getActiveWatchedSessionIds() {
+    const watched = new Set();
+    if (!this.dataDir) return watched;
+    const watchDir = path.join(this.dataDir, "watches");
+    let entries = [];
+    try {
+      entries = await fsp.readdir(watchDir, { withFileTypes: true });
+    } catch {
+      return watched;
+    }
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.endsWith(".json")) continue;
+      const fullPath = path.join(watchDir, ent.name);
+      try {
+        const raw = await fsp.readFile(fullPath, "utf-8");
+        const info = JSON.parse(raw);
+        const pid = Number(info?.pid);
+        if (!Number.isInteger(pid) || pid <= 0) {
+          await fsp.unlink(fullPath).catch(() => {});
+          continue;
+        }
+        let alive = false;
+        try {
+          process.kill(pid, 0);
+          alive = true;
+        } catch (err) {
+          alive = err?.code === "EPERM";
+        }
+        if (!alive) {
+          await fsp.unlink(fullPath).catch(() => {});
+          continue;
+        }
+        for (const sid of info?.sessions || []) {
+          if (typeof sid === "string" && sid) watched.add(sid);
+        }
+      } catch {
+        // 忽略瞬时写入半截的锁文件
+      }
+    }
+    return watched;
   }
 
   /**
@@ -1922,6 +2008,7 @@ export class CodexAcpBridge {
         // 远端列表拉取失败时保留本地索引，不阻塞界面展示
       }
     }
+    const watchedSet = await this.getActiveWatchedSessionIds();
     const map = new Map();
     for (const [id, item] of this.persistedIndex.entries()) {
       map.set(id, {
@@ -1933,6 +2020,7 @@ export class CodexAcpBridge {
         updatedAt: item.updatedAt || 0,
         status: "idle",
         live: false,
+        watchedByHost: watchedSet.has(id),
         currentModeId: item.currentModeId ?? null,
         currentModelId: item.currentModelId ?? null,
         pendingPermissionCount: 0,
@@ -1951,6 +2039,7 @@ export class CodexAcpBridge {
         updatedAt: s.updatedAt,
         status: s.status,
         live: s.live,
+        watchedByHost: watchedSet.has(id),
         currentModeId: s.modes?.currentModeId ?? null,
         currentModelId: s.models?.currentModelId ?? null,
         pendingPermissionCount: s.pendingPermissions.length,
@@ -2098,6 +2187,7 @@ export class CodexAcpBridge {
         ? session.timeline.slice(-maxTimelineItems)
         : session.timeline;
 
+    const watchedSet = await this.getActiveWatchedSessionIds();
     return {
       sessionId: session.sessionId,
       title: session.title,
@@ -2106,6 +2196,7 @@ export class CodexAcpBridge {
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
       live: session.live,
+      watchedByHost: watchedSet.has(session.sessionId),
       status: session.status,
       modes: structuredClone(session.modes),
       models: structuredClone(session.models),
@@ -2125,9 +2216,11 @@ export class CodexAcpBridge {
   /**
    * 向指定会话发送指令。当 wait=true 时会等待回合结束，但一旦遇到待审批请求或超时会提前返回，避免死锁。
    */
-  async sendPrompt({ sessionId, prompt, author = "user", wait = true, timeoutMs = 120000 }) {
-    if (!prompt || !String(prompt).trim()) {
-      throw new Error("prompt 不能为空");
+  async sendPrompt({ sessionId, prompt, images = [], author = "user", wait = true, timeoutMs = 120000 }) {
+    const cleanImages = normalizeImageAttachments(images);
+    const hasText = Boolean(prompt && String(prompt).trim());
+    if (!hasText && cleanImages.length === 0) {
+      throw new Error("prompt 或图片不能同时为空");
     }
     const conn = await this.ensureConnected();
     const session = await this.ensureLiveSession(sessionId);
@@ -2135,24 +2228,33 @@ export class CodexAcpBridge {
 
     // 若当前已有回合在运行，优先走 _session/steering 中途引导
     if (session.activeTurn) {
-      return this.steerSession({ sessionId: session.sessionId, prompt, author });
+      return this.steerSession({ sessionId: session.sessionId, prompt, images: cleanImages, author });
     }
 
     this._finalizeStreaming(session);
     const turnId = `turn_${Date.now()}_${++this.turnSeq}`;
     const startedAt = Date.now();
+    const displayText = hasText ? String(prompt) : `（附带 ${cleanImages.length} 张图片）`;
     session.lastError = null;
     session.lastStopReason = null;
     session.lastTurnId = turnId;
     session.lastTurnSummary = null;
     session.status = "running";
     session.updatedAt = startedAt;
-    session.lastPromptPreview = String(prompt).trim().slice(0, 120);
+    session.lastPromptPreview = displayText.trim().slice(0, 120);
     session.timeline.push({
       id: `item_${++this.itemSeq}`,
       kind: "user",
       author,
-      text: String(prompt),
+      text: displayText,
+      ...(cleanImages.length > 0
+        ? {
+            images: cleanImages.map((img) => ({
+              name: img.name,
+              dataUrl: `data:${img.mimeType};base64,${img.data}`,
+            })),
+          }
+        : {}),
       createdAt: startedAt,
       updatedAt: startedAt,
     });
@@ -2164,7 +2266,7 @@ export class CodexAcpBridge {
     const turnPromise = conn.agent
       .request(AGENT_METHODS.session_prompt, {
         sessionId: session.sessionId,
-        prompt: [{ type: "text", text: String(prompt) }],
+        prompt: buildPromptBlocks(prompt, cleanImages),
       })
       .then((resp) => {
         this._finalizeStreaming(session);
@@ -2278,22 +2380,36 @@ export class CodexAcpBridge {
   /**
    * 在回合运行中途发送插话引导。
    */
-  async steerSession({ sessionId, prompt, author = "user" }) {
+  async steerSession({ sessionId, prompt, images = [], author = "user" }) {
+    const cleanImages = normalizeImageAttachments(images);
+    const hasText = Boolean(prompt && String(prompt).trim());
+    if (!hasText && cleanImages.length === 0) {
+      throw new Error("插话内容或图片不能同时为空");
+    }
     const conn = await this.ensureConnected();
     const session = await this.ensureLiveSession(sessionId);
+    const displayText = hasText ? String(prompt) : `（附带 ${cleanImages.length} 张图片）`;
     session.timeline.push({
       id: `item_${++this.itemSeq}`,
       kind: "user",
       author,
       steering: true,
-      text: String(prompt),
+      text: displayText,
+      ...(cleanImages.length > 0
+        ? {
+            images: cleanImages.map((img) => ({
+              name: img.name,
+              dataUrl: `data:${img.mimeType};base64,${img.data}`,
+            })),
+          }
+        : {}),
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
     session.updatedAt = Date.now();
     await conn.agent.request("_session/steering", {
       sessionId: session.sessionId,
-      prompt: [{ type: "text", text: String(prompt) }],
+      prompt: buildPromptBlocks(prompt, cleanImages),
     });
     return { sessionId: session.sessionId, steered: true, status: session.status };
   }

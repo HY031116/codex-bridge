@@ -15,6 +15,7 @@ const TERMINAL_STATUSES = new Set(["completed", "waiting_permission", "error", "
  */
 function parseArgs(argv) {
   const sessions = [];
+  const skipPermissions = [];
   let dataDir = path.join(PLUGIN_ROOT, ".data");
   let turnId = "";
   let mode = "any";
@@ -39,6 +40,14 @@ function parseArgs(argv) {
       turnId = argv[++i].trim();
     } else if (arg.startsWith("--turn=")) {
       turnId = arg.slice("--turn=".length).trim();
+    } else if (arg === "--skip-permission" && argv[i + 1]) {
+      for (const p of argv[++i].split(",")) {
+        if (p.trim()) skipPermissions.push(p.trim());
+      }
+    } else if (arg.startsWith("--skip-permission=")) {
+      for (const p of arg.slice("--skip-permission=".length).split(",")) {
+        if (p.trim()) skipPermissions.push(p.trim());
+      }
     } else if (arg === "--mode" && argv[i + 1]) {
       mode = argv[++i].trim();
     } else if (arg.startsWith("--mode=")) {
@@ -57,6 +66,7 @@ function parseArgs(argv) {
   return {
     dataDir: path.resolve(dataDir),
     sessions: Array.from(new Set(sessions)),
+    skipPermissions: new Set(skipPermissions),
     turnId,
     mode: mode === "all" ? "all" : "any",
     timeoutSec,
@@ -82,18 +92,51 @@ function readEvent(filePath) {
 /**
  * 判断事件是否已到达可唤醒主 Agent 的终态或中断态。
  */
-function isReadyEvent(evt, expectedTurnId) {
+function isReadyEvent(evt, expectedTurnId, skipPermissions = new Set()) {
   if (!evt || !TERMINAL_STATUSES.has(evt.status)) return false;
   if (expectedTurnId && evt.turnId && evt.turnId !== expectedTurnId) {
     return false;
+  }
+  // 若该条 waiting_permission 已被通知并显式跳过，则继续等待后续完成或下一条新审批
+  if (evt.status === "waiting_permission" && skipPermissions.size > 0) {
+    const perms = Array.isArray(evt.pendingPermissions) ? evt.pendingPermissions : [];
+    if (
+      perms.length > 0 &&
+      perms.every((p) => p?.permissionId && skipPermissions.has(p.permissionId))
+    ) {
+      return false;
+    }
   }
   return true;
 }
 
 /**
+ * 构造报告审批后立即后台续听的 wait-turn 命令（确保侧边栏直接点放行也不会漏接完成通知）。
+ */
+function buildResumeWaitCommand(opts, permIds = []) {
+  const normalizedDataDir = opts.dataDir.replace(/\\/g, "/");
+  const allSkip = Array.from(new Set([...opts.skipPermissions, ...permIds.filter(Boolean)]));
+  const parts = [
+    `node "${__filename}"`,
+    `--data-dir "${normalizedDataDir}"`,
+    ...opts.sessions.map((s) => `--session "${s}"`),
+  ];
+  if (opts.sessions.length === 1 && opts.turnId) {
+    parts.push(`--turn "${opts.turnId}"`);
+  }
+  if (opts.mode && opts.sessions.length > 1) {
+    parts.push(`--mode ${opts.mode}`);
+  }
+  if (allSkip.length > 0) {
+    parts.push(`--skip-permission "${allSkip.join(",")}"`);
+  }
+  return parts.join(" ");
+}
+
+/**
  * 将单个或一组事件格式化为简洁可读的结构化交接报告。
  */
-function formatEventReport(events, timedOut = false) {
+function formatEventReport(events, timedOut = false, opts = null) {
   const blocks = [];
   if (timedOut) {
     blocks.push("[Codex 通知] 等待超时，以下为当前会话状态快照（可继续挂起等待或调用 codex_get_session）：");
@@ -126,7 +169,12 @@ function formatEventReport(events, timedOut = false) {
           );
         }
       }
-      lines.push("请先向用户确认，再调用 codex_respond_permission 处理审批并重新挂起等待。");
+      const permIds = perms.map((p) => p.permissionId).filter(Boolean);
+      const resumeCmd = opts ? buildResumeWaitCommand(opts, permIds) : "";
+      lines.push(
+        "请向用户展示审批说明；无论用户可能在侧边栏直接点放行还是回复确认，请立刻在后台启动以下续听命令（防止侧边栏放行后失联）：",
+      );
+      if (resumeCmd) lines.push(resumeCmd);
     } else if (evt.status === "completed") {
       const summary = evt.summary || {};
       const files = Array.isArray(summary.modifiedFiles) ? summary.modifiedFiles : [];
@@ -174,7 +222,24 @@ if (opts.sessions.length === 0) {
 }
 
 const eventsDir = path.join(opts.dataDir, "events");
+const watchesDir = path.join(opts.dataDir, "watches");
+const watchLockFile = path.join(watchesDir, `watch_${process.pid}.json`);
 fs.mkdirSync(eventsDir, { recursive: true });
+fs.mkdirSync(watchesDir, { recursive: true });
+try {
+  fs.writeFileSync(
+    watchLockFile,
+    JSON.stringify({
+      pid: process.pid,
+      sessions: opts.sessions,
+      turnId: opts.turnId || null,
+      startedAt: Date.now(),
+    }),
+    "utf-8",
+  );
+} catch {
+  // 忽略监听标记写入失败
+}
 
 const targets = opts.sessions.map((sessionId) => ({
   sessionId,
@@ -186,6 +251,23 @@ let finished = false;
 let watcher = null;
 let pollTimer = null;
 let timeoutTimer = null;
+
+function cleanupWatchLock() {
+  try {
+    if (fs.existsSync(watchLockFile)) fs.unlinkSync(watchLockFile);
+  } catch {
+    // 忽略清理失败
+  }
+}
+
+process.on("SIGINT", () => {
+  cleanupWatchLock();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  cleanupWatchLock();
+  process.exit(0);
+});
 
 function finish(events, timedOut = false) {
   if (finished) return;
@@ -199,11 +281,12 @@ function finish(events, timedOut = false) {
   }
   if (pollTimer) clearInterval(pollTimer);
   if (timeoutTimer) clearTimeout(timeoutTimer);
+  cleanupWatchLock();
 
   if (opts.jsonOutput) {
     console.log(JSON.stringify({ timedOut, events }, null, 2));
   } else {
-    console.log(formatEventReport(events, timedOut));
+    console.log(formatEventReport(events, timedOut, opts));
   }
   process.exit(0);
 }
@@ -215,8 +298,12 @@ function check() {
     event: readEvent(t.filePath),
   }));
 
-  // 任何会话触发 waiting_permission 时立刻唤醒，避免多任务等待死锁
-  const waiting = snapshots.find((s) => isReadyEvent(s.event, expectedTurn) && s.event.status === "waiting_permission");
+  // 任何会话触发未跳过的新 waiting_permission 时立刻唤醒，避免多任务等待死锁
+  const waiting = snapshots.find(
+    (s) =>
+      isReadyEvent(s.event, expectedTurn, opts.skipPermissions) &&
+      s.event.status === "waiting_permission",
+  );
   if (waiting) {
     const out = opts.mode === "all" ? snapshots.map((s) => s.event || { sessionId: s.sessionId, status: "running" }) : [waiting.event];
     finish(out, false);
@@ -224,12 +311,12 @@ function check() {
   }
 
   if (opts.mode === "any") {
-    const hit = snapshots.find((s) => isReadyEvent(s.event, expectedTurn));
+    const hit = snapshots.find((s) => isReadyEvent(s.event, expectedTurn, opts.skipPermissions));
     if (hit) {
       finish([hit.event], false);
     }
   } else {
-    const allDone = snapshots.every((s) => isReadyEvent(s.event, expectedTurn));
+    const allDone = snapshots.every((s) => isReadyEvent(s.event, expectedTurn, opts.skipPermissions));
     if (allDone) {
       finish(
         snapshots.map((s) => s.event),

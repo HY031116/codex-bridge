@@ -80,6 +80,7 @@ const el = {
   headerTitleText: document.getElementById("headerTitleText"),
   headerProjectBadge: document.getElementById("headerProjectBadge"),
   headerWorktreeBadge: document.getElementById("headerWorktreeBadge"),
+  hostWatchBadge: document.getElementById("hostWatchBadge"),
   headerQuotaPill: document.getElementById("headerQuotaPill"),
   autoHandoffBtn: document.getElementById("autoHandoffBtn"),
   attachCtxBtn: document.getElementById("attachCtxBtn"),
@@ -94,12 +95,16 @@ const el = {
   deleteSessionBtn: document.getElementById("deleteSessionBtn"),
   timelineScroll: document.getElementById("timelineScroll"),
   timeline: document.getElementById("timeline"),
+  scrollBottomBtn: document.getElementById("scrollBottomBtn"),
   permBanner: document.getElementById("permBanner"),
   permTitle: document.getElementById("permTitle"),
   permDetail: document.getElementById("permDetail"),
   permActions: document.getElementById("permActions"),
+  composerAttachments: document.getElementById("composerAttachments"),
   promptInput: document.getElementById("promptInput"),
+  imageFileInput: document.getElementById("imageFileInput"),
   slashBtn: document.getElementById("slashBtn"),
+  imageAttachBtn: document.getElementById("imageAttachBtn"),
   projectPickerBtn: document.getElementById("projectPickerBtn"),
   projectPickerLabel: document.getElementById("projectPickerLabel"),
   modePickerBtn: document.getElementById("modePickerBtn"),
@@ -136,6 +141,7 @@ const state = {
   draftingNew: false,
   session: null,
   optimisticUserText: null,
+  optimisticImages: [],
   filterText: "",
   editingSessionId: null,
   activePopoverKey: null,
@@ -176,6 +182,11 @@ const state = {
   prevSessionStatus: new Map(),
   lastAutoHandoffKey: new Map(),
   lastRenderedSignature: "",
+  lastRenderedSessionId: null,
+  openDetailKeys: new Set(),
+  closedDefaultDetailKeys: new Set(),
+  pendingImages: [],
+  hasUnreadBelow: false,
   toastTimer: null,
 };
 
@@ -215,10 +226,56 @@ function formatInlineMarkdown(raw) {
     return `\u0000CODE_${idx}\u0000`;
   });
   return withPlaceholders
+    .replace(/~~([^~]+)~~/g, "<del>$1</del>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a data-ext-link="$2">$1</a>')
     .replace(/\u0000CODE_(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] || "");
+}
+
+function splitMarkdownTableRow(line) {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((c) => c.trim());
+}
+
+function parseTableAlignRow(line, colCount) {
+  if (!/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(line)) return null;
+  const cells = splitMarkdownTableRow(line);
+  if (cells.length !== colCount) return null;
+  return cells.map((c) => {
+    if (c.startsWith(":") && c.endsWith(":")) return "center";
+    if (c.endsWith(":")) return "right";
+    return "left";
+  });
+}
+
+function renderMarkdownPlainLines(lines) {
+  if (lines.length === 0) return "";
+  if (lines.length === 1 && /^---+$/.test(lines[0].trim())) {
+    return "<hr>";
+  }
+  if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
+    const items = lines
+      .map((l) => `<li>${formatInlineMarkdown(l.replace(/^\s*[-*]\s+/, ""))}</li>`)
+      .join("");
+    return `<ul>${items}</ul>`;
+  }
+  if (lines.every((l) => /^\s*\d+\.\s+/.test(l))) {
+    const items = lines
+      .map((l) => `<li>${formatInlineMarkdown(l.replace(/^\s*\d+\.\s+/, ""))}</li>`)
+      .join("");
+    return `<ol>${items}</ol>`;
+  }
+  if (lines.length === 1 && /^#{1,4}\s+/.test(lines[0])) {
+    const m = lines[0].match(/^(#{1,4})\s+(.*)$/);
+    const tag = `h${Math.min(3, m[1].length)}`;
+    return `<${tag}>${formatInlineMarkdown(m[2])}</${tag}>`;
+  }
+  if (lines.every((l) => /^>\s?/.test(l))) {
+    const quote = lines.map((l) => formatInlineMarkdown(l.replace(/^>\s?/, ""))).join("<br>");
+    return `<blockquote>${quote}</blockquote>`;
+  }
+  return `<p>${lines.map(formatInlineMarkdown).join("<br>")}</p>`;
 }
 
 function renderMarkdownLite(text) {
@@ -232,28 +289,47 @@ function renderMarkdownLite(text) {
       const blocks = plain.split(/\n{2,}/);
       for (const block of blocks) {
         const lines = block.split("\n");
-        if (lines.length === 1 && /^---+$/.test(lines[0].trim())) {
-          html += "<hr>";
-        } else if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
-          const items = lines
-            .map((l) => `<li>${formatInlineMarkdown(l.replace(/^\s*[-*]\s+/, ""))}</li>`)
-            .join("");
-          html += `<ul>${items}</ul>`;
-        } else if (lines.every((l) => /^\s*\d+\.\s+/.test(l))) {
-          const items = lines
-            .map((l) => `<li>${formatInlineMarkdown(l.replace(/^\s*\d+\.\s+/, ""))}</li>`)
-            .join("");
-          html += `<ol>${items}</ol>`;
-        } else if (lines.length === 1 && /^#{1,3}\s+/.test(lines[0])) {
-          const m = lines[0].match(/^(#{1,3})\s+(.*)$/);
-          const tag = `h${m[1].length}`;
-          html += `<${tag}>${formatInlineMarkdown(m[2])}</${tag}>`;
-        } else if (lines.every((l) => /^>\s?/.test(l))) {
-          const quote = lines.map((l) => formatInlineMarkdown(l.replace(/^>\s?/, ""))).join("<br>");
-          html += `<blockquote>${quote}</blockquote>`;
-        } else {
-          html += `<p>${lines.map(formatInlineMarkdown).join("<br>")}</p>`;
+        let idx = 0;
+        let textBuf = [];
+        const flushText = () => {
+          if (textBuf.length > 0) {
+            html += renderMarkdownPlainLines(textBuf);
+            textBuf = [];
+          }
+        };
+        while (idx < lines.length) {
+          const cur = lines[idx];
+          const next = idx + 1 < lines.length ? lines[idx + 1] : "";
+          if (cur.includes("|") && next) {
+            const headers = splitMarkdownTableRow(cur);
+            const aligns = headers.length > 0 ? parseTableAlignRow(next, headers.length) : null;
+            if (aligns) {
+              flushText();
+              idx += 2;
+              const bodyRows = [];
+              while (idx < lines.length && lines[idx].includes("|") && lines[idx].trim()) {
+                bodyRows.push(splitMarkdownTableRow(lines[idx]));
+                idx += 1;
+              }
+              const thHtml = headers
+                .map((h, ci) => `<th style="text-align:${aligns[ci] || "left"}">${formatInlineMarkdown(h)}</th>`)
+                .join("");
+              const tbHtml = bodyRows
+                .map((row) => {
+                  const tds = headers
+                    .map((_, ci) => `<td style="text-align:${aligns[ci] || "left"}">${formatInlineMarkdown(row[ci] || "")}</td>`)
+                    .join("");
+                  return `<tr>${tds}</tr>`;
+                })
+                .join("");
+              html += `<div class="md-table-wrap"><table class="md-table"><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table></div>`;
+              continue;
+            }
+          }
+          textBuf.push(cur);
+          idx += 1;
         }
+        flushText();
       }
     }
 
@@ -707,6 +783,9 @@ function renderSidebar() {
     }
     const active = !state.draftingNew && s.sessionId === state.activeSessionId ? "active" : "";
     const menuOpen = state.menuSessionId === s.sessionId ? "menu-open" : "";
+    const watchDot = s.watchedByHost
+      ? `<span class="thread-watch-dot" title="主对话联动监听中"></span>`
+      : "";
     const spinning =
       s.status === "running" || s.status === "waiting_permission"
         ? `<span class="thread-spinner"></span>`
@@ -715,6 +794,7 @@ function renderSidebar() {
       <div class="thread-row ${active} ${menuOpen}">
         <button type="button" class="thread-btn ${flat ? "flat" : ""}" data-select-session="${escapeHtml(s.sessionId)}" title="${escapeHtml(s.title)}">
           <span class="thread-title">${escapeHtml(s.title)}</span>
+          ${watchDot}
           ${spinning}
         </button>
         <button type="button" class="icon-btn thread-more" data-thread-menu="${escapeHtml(s.sessionId)}" title="会话操作">${dotsSvg}</button>
@@ -722,13 +802,17 @@ function renderSidebar() {
     `;
   };
 
+  const assignedSessionIds = new Set();
   const projectBlocks = [];
   for (const [key, group] of groups.entries()) {
     const collapsed = collapsedSet.has(key);
     const name = folderBaseName(group.cwd);
     const selectedCls =
       state.draftingNew && pathKey(state.selectedCwd) === key ? "selected-project" : "";
+    for (const item of group.items) assignedSessionIds.add(item.sessionId);
     const rows = collapsed ? "" : group.items.slice(0, 8).map((s) => renderThreadRow(s, false)).join("");
+    const countBadge =
+      group.items.length > 0 ? `<span class="project-count">${group.items.length}</span>` : "";
     projectBlocks.push(`
       <div class="project-group">
         <div class="project-row ${selectedCls}" data-toggle-project="${escapeHtml(group.cwd)}" title="${escapeHtml(group.cwd)}">
@@ -736,6 +820,7 @@ function renderSidebar() {
             ${collapsed ? chevronRight : chevronDown}
             ${folderSvg}
             <span class="project-name">${escapeHtml(name)}</span>
+            ${countBadge}
           </div>
           <div class="project-actions">
             <button type="button" class="icon-btn" data-new-in-project="${escapeHtml(group.cwd)}" title="在此项目新建聊天">${plusSvg}</button>
@@ -747,11 +832,11 @@ function renderSidebar() {
     `);
   }
 
-  const recentRows = filteredSessions
-    .filter((s) => !(pluginKey && pathKey(s.cwd) === pluginKey))
-    .slice(0, 12)
-    .map((s) => renderThreadRow(s, true))
-    .join("");
+  // 仅在“其他会话”展示未归入上方可见项目的会话，避免同会话上下重复占屏
+  const orphanSessions = filteredSessions.filter(
+    (s) => !assignedSessionIds.has(s.sessionId) && !(pluginKey && pathKey(s.cwd) === pluginKey),
+  );
+  const recentRows = orphanSessions.slice(0, 12).map((s) => renderThreadRow(s, true)).join("");
 
   el.sidebarList.innerHTML = `
     <div class="side-section-head">
@@ -759,10 +844,11 @@ function renderSidebar() {
       <button id="addProjectToggleBtn" type="button" class="icon-btn" title="添加项目目录">${plusSvg}</button>
     </div>
     ${projectBlocks.join("") || `<div class="hint" style="padding:4px 10px">暂无项目</div>`}
-    <div class="side-section-head">
-      <span class="side-section-label">最近</span>
-    </div>
-    ${recentRows || `<div class="hint" style="padding:4px 10px">暂无历史会话</div>`}
+    ${
+      recentRows
+        ? `<div class="side-section-head"><span class="side-section-label">其他会话</span></div>${recentRows}`
+        : ""
+    }
   `;
 
   if (state.editingSessionId) {
@@ -824,6 +910,10 @@ function renderHeaderAndControls() {
     el.headerWorktreeBadge.style.display = "none";
     el.headerWorktreeBadge.textContent = "";
     el.headerWorktreeBadge.title = "";
+  }
+
+  if (el.hostWatchBadge) {
+    el.hostWatchBadge.style.display = !isDraft && s?.watchedByHost ? "inline-flex" : "none";
   }
 
   const st = s?.status || "idle";
@@ -930,12 +1020,177 @@ function toolKindIconSvg(kind) {
   return `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>`;
 }
 
+function updateScrollBottomBtn() {
+  if (!el.scrollBottomBtn || !el.timelineScroll) return;
+  const gap =
+    el.timelineScroll.scrollHeight - el.timelineScroll.scrollTop - el.timelineScroll.clientHeight;
+  const show = gap > 140;
+  el.scrollBottomBtn.classList.toggle("show", show);
+  if (!show) state.hasUnreadBelow = false;
+  el.scrollBottomBtn.classList.toggle("has-new", show && state.hasUnreadBelow);
+}
+
+function captureOpenDetailsState() {
+  for (const det of el.timeline.querySelectorAll("details[data-detail-key]")) {
+    const key = det.getAttribute("data-detail-key");
+    if (!key) continue;
+    const defaultOpen = det.getAttribute("data-default-open") === "1";
+    if (det.open) {
+      state.openDetailKeys.add(key);
+      state.closedDefaultDetailKeys.delete(key);
+    } else {
+      state.openDetailKeys.delete(key);
+      if (defaultOpen) state.closedDefaultDetailKeys.add(key);
+    }
+  }
+}
+
+function isTimelineTextSelected() {
+  const sel = window.getSelection?.();
+  if (!sel || sel.isCollapsed || !String(sel.toString() || "").trim()) return false;
+  return Boolean(
+    (sel.anchorNode && el.timeline.contains(sel.anchorNode)) ||
+      (sel.focusNode && el.timeline.contains(sel.focusNode)),
+  );
+}
+
+function collectTurnModifiedFiles(items, beforeIdx) {
+  const files = new Set();
+  for (let i = beforeIdx - 1; i >= 0; i--) {
+    const prev = items[i];
+    if (!prev || prev.kind === "user" || prev.kind === "assistant") break;
+    if (prev.kind !== "tool_call") continue;
+    for (const c of prev.content || []) {
+      if (c?.type === "diff" && c.path) files.add(c.path);
+    }
+    if (prev.toolKind === "edit" || prev.toolKind === "delete" || prev.toolKind === "move") {
+      for (const loc of prev.locations || []) {
+        if (loc?.path) files.add(loc.path);
+      }
+    }
+  }
+  return Array.from(files);
+}
+
+function renderSingleActivityItem(item, chevronSvg) {
+  if (item.kind === "thought") {
+    const key = `thought:${item.id}`;
+    const defaultOpen = Boolean(item.streaming);
+    const isOpen =
+      state.openDetailKeys.has(key) || (defaultOpen && !state.closedDefaultDetailKeys.has(key));
+    return `
+      <details class="activity-row" data-detail-key="${escapeHtml(key)}" data-default-open="${defaultOpen ? "1" : "0"}" ${isOpen ? "open" : ""}>
+        <summary>
+          ${chevronSvg}
+          <span class="act-dot ${item.streaming ? "running" : "completed"}"></span>
+          <span class="act-title">${item.streaming ? "思考中…" : "已思考"}</span>
+        </summary>
+        <div class="activity-body">${escapeHtml(item.text)}</div>
+      </details>
+    `;
+  }
+
+  const key = `tool:${item.id}`;
+  const isOpen = state.openDetailKeys.has(key);
+  const filePaths = new Set();
+  for (const loc of item.locations || []) {
+    if (loc?.path) filePaths.add(loc.path);
+  }
+  for (const c of item.content || []) {
+    if (c?.type === "diff" && c.path) filePaths.add(c.path);
+  }
+  const fileRow =
+    filePaths.size > 0
+      ? `<div class="file-link-row">${Array.from(filePaths)
+          .map(
+            (p) =>
+              `<button type="button" class="file-chip" data-open-file="${escapeHtml(p)}" title="${state.canMessageHost ? "在 Antigravity 中打开文件" : "复制文件路径"}">${escapeHtml(folderBaseName(p))}</button>`,
+          )
+          .join("")}</div>`
+      : "";
+
+  const parts = [];
+  if (item.rawInput) {
+    parts.push(
+      escapeHtml(
+        typeof item.rawInput === "string"
+          ? item.rawInput
+          : JSON.stringify(item.rawInput, null, 2),
+      ),
+    );
+  }
+  for (const c of item.content || []) {
+    if (c.type === "diff") parts.push(renderDiffText(c));
+    else if (c.type === "text") parts.push(escapeHtml(c.text));
+    else parts.push(escapeHtml(JSON.stringify(c)));
+  }
+  const kindTag = TOOL_KIND_LABELS[item.toolKind] || "";
+  const prefix = kindTag ? `[${kindTag}] ` : "";
+  return `
+    <details class="activity-row" data-detail-key="${escapeHtml(key)}" data-default-open="0" ${isOpen ? "open" : ""}>
+      <summary>
+        ${chevronSvg}
+        <span class="act-dot ${escapeHtml(item.status || "pending")}"></span>
+        ${toolKindIconSvg(item.toolKind)}
+        <span class="act-title">${escapeHtml(prefix + item.title)}</span>
+      </summary>
+      <div class="activity-body">${fileRow}${parts.join("\n\n") || "无输出"}</div>
+    </details>
+  `;
+}
+
+function summarizeActivityGroup(groupItems) {
+  const counts = { read: 0, edit: 0, execute: 0, search: 0, thought: 0, other: 0 };
+  let activeTitle = "";
+  let hasFailed = false;
+  let isActive = false;
+
+  for (const item of groupItems) {
+    if (item.kind === "thought") {
+      counts.thought += 1;
+      if (item.streaming) {
+        isActive = true;
+        activeTitle = "思考中…";
+      }
+      continue;
+    }
+    const k = item.toolKind;
+    if (k === "read") counts.read += 1;
+    else if (k === "edit" || k === "delete" || k === "move") counts.edit += 1;
+    else if (k === "execute") counts.execute += 1;
+    else if (k === "search") counts.search += 1;
+    else counts.other += 1;
+
+    if (item.status === "failed") hasFailed = true;
+    if (item.status === "running" || item.status === "in_progress" || item.status === "pending") {
+      isActive = true;
+      activeTitle = `${TOOL_KIND_LABELS[k] ? `[${TOOL_KIND_LABELS[k]}] ` : ""}${item.title || "处理中"}`;
+    }
+  }
+
+  const statParts = [];
+  if (counts.read > 0) statParts.push(`读 ${counts.read}`);
+  if (counts.edit > 0) statParts.push(`改 ${counts.edit}`);
+  if (counts.execute > 0) statParts.push(`终端 ${counts.execute}`);
+  if (counts.search > 0) statParts.push(`搜 ${counts.search}`);
+  if (counts.other > 0) statParts.push(`工具 ${counts.other}`);
+  if (counts.thought > 0) statParts.push(`思考 ${counts.thought}`);
+
+  const label = isActive
+    ? `进行中 (${groupItems.length} 步) · ${activeTitle || statParts.join(" / ")}`
+    : `过程步骤 (${groupItems.length} 步) · ${statParts.join(" / ")}`;
+  const dotClass = isActive ? "running" : hasFailed ? "failed" : "completed";
+  return { label, dotClass };
+}
+
 function renderTimeline() {
   const s = state.session;
+  const currentSid = s?.sessionId || null;
   const hasRealTimeline =
     !state.draftingNew && s && Array.isArray(s.timeline) && s.timeline.length > 0;
 
   if (!hasRealTimeline && !state.optimisticUserText) {
+    state.lastRenderedSessionId = currentSid;
     const cwdDisplay =
       (!state.draftingNew && s?.cwd) || state.selectedCwd || state.defaultCwd || "当前工作区";
     const folderName = folderBaseName(cwdDisplay);
@@ -972,6 +1227,7 @@ function renderTimeline() {
       const lbl = document.getElementById("emptyProjectLabel");
       if (lbl) lbl.textContent = folderName;
     }
+    updateScrollBottomBtn();
     return;
   }
 
@@ -984,19 +1240,42 @@ function renderTimeline() {
         kind: "user",
         author: "user",
         text: state.optimisticUserText,
+        images: state.optimisticImages.length > 0 ? state.optimisticImages : undefined,
       });
     }
   }
 
   const isRunning = Boolean(state.optimisticUserText || s?.status === "running");
   const sig = JSON.stringify([
+    currentSid || "",
     s?.status || "optimistic",
     s?.lastError || "",
     state.optimisticUserText || "",
-    timelineItems.map((i) => [i.id, i.updatedAt, i.status, i.text?.length || 0]),
+    timelineItems.map((i) => [
+      i.id,
+      i.updatedAt,
+      i.status,
+      i.text?.length || 0,
+      i.content?.length || 0,
+      i.entries?.length || 0,
+      i.images?.length || 0,
+    ]),
   ]);
   if (sig === state.lastRenderedSignature) return;
+
+  const switchedSession = state.lastRenderedSessionId !== currentSid;
+  if (switchedSession) {
+    state.openDetailKeys.clear();
+    state.closedDefaultDetailKeys.clear();
+  } else if (isTimelineTextSelected()) {
+    // 同一会话轮询刷新期间，若用户正在选中回复文本准备复制，则暂缓重绘避免冲掉选区
+    return;
+  } else {
+    captureOpenDetailsState();
+  }
+
   state.lastRenderedSignature = sig;
+  state.lastRenderedSessionId = currentSid;
 
   const nearBottom =
     el.timelineScroll.scrollHeight - el.timelineScroll.scrollTop - el.timelineScroll.clientHeight < 72;
@@ -1008,114 +1287,111 @@ function renderTimeline() {
   const copySvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
   const sendSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"></path><polyline points="16 6 12 2 8 6"></polyline><line x1="12" y1="2" x2="12" y2="15"></line></svg>`;
 
-  const html = timelineItems
-    .map((item) => {
-      if (item.kind === "user") {
-        const isModel = item.author === "model";
-        const cls = isModel ? "user-bubble from-model" : "user-bubble";
-        const metaParts = [];
-        if (isModel) metaParts.push(`<span class="tag-model">Antigravity</span>`);
-        if (item.steering) metaParts.push(`<span>插话</span>`);
-        return `
-          <div class="user-turn">
-            ${metaParts.length ? `<div class="user-meta">${metaParts.join(" · ")}</div>` : ""}
-            <div class="${cls}">${renderMarkdownLite(item.text)}</div>
-          </div>
-        `;
+  const renderedChunks = [];
+  for (let i = 0; i < timelineItems.length; i++) {
+    const item = timelineItems[i];
+    if (item.kind === "thought" || item.kind === "tool_call") {
+      const group = [item];
+      while (
+        i + 1 < timelineItems.length &&
+        (timelineItems[i + 1].kind === "thought" || timelineItems[i + 1].kind === "tool_call")
+      ) {
+        group.push(timelineItems[++i]);
       }
-      if (item.kind === "assistant") {
-        const copyId = registerCopyText(item.text);
-        return `
-          <div class="assistant-turn">
-            <div class="assistant-body">${renderMarkdownLite(item.text)}</div>
-            <div class="turn-actions">
-              <button type="button" class="mini-icon-btn" data-copy-id="${copyId}" title="复制">${copySvg}</button>
-              ${state.canMessageHost ? `<button type="button" class="mini-icon-btn" data-send-reply="${copyId}" title="发回 Antigravity 对话">${sendSvg}</button>` : ""}
-              ${item.streaming ? `<span class="hint">输出中…</span>` : ""}
-            </div>
-          </div>
-        `;
-      }
-      if (item.kind === "thought") {
-        return `
-          <details class="activity-row" ${item.streaming ? "open" : ""}>
+      if (group.length === 1) {
+        renderedChunks.push(renderSingleActivityItem(group[0], chevronSvg));
+      } else {
+        const gKey = `grp:${group[0].id}`;
+        const isGroupOpen = state.openDetailKeys.has(gKey);
+        const { label, dotClass } = summarizeActivityGroup(group);
+        const childrenHtml = group.map((g) => renderSingleActivityItem(g, chevronSvg)).join("");
+        renderedChunks.push(`
+          <details class="activity-group" data-detail-key="${escapeHtml(gKey)}" data-default-open="0" ${isGroupOpen ? "open" : ""}>
             <summary>
               ${chevronSvg}
-              <span class="act-dot ${item.streaming ? "running" : "completed"}"></span>
-              <span class="act-title">${item.streaming ? "思考中…" : "已思考"}</span>
+              <span class="act-dot ${dotClass}"></span>
+              <span class="act-title">${escapeHtml(label)}</span>
             </summary>
-            <div class="activity-body">${escapeHtml(item.text)}</div>
+            <div class="activity-group-list">${childrenHtml}</div>
           </details>
-        `;
+        `);
       }
-      if (item.kind === "tool_call") {
-        const filePaths = new Set();
-        for (const loc of item.locations || []) {
-          if (loc?.path) filePaths.add(loc.path);
-        }
-        for (const c of item.content || []) {
-          if (c?.type === "diff" && c.path) filePaths.add(c.path);
-        }
-        const fileRow =
-          filePaths.size > 0
-            ? `<div class="file-link-row">${Array.from(filePaths)
-                .map(
-                  (p) =>
-                    `<button type="button" class="file-chip" data-open-file="${escapeHtml(p)}" title="${state.canMessageHost ? "在 Antigravity 中打开文件" : "复制文件路径"}">${escapeHtml(folderBaseName(p))}</button>`,
-                )
-                .join("")}</div>`
-            : "";
+      continue;
+    }
 
-        const parts = [];
-        if (item.rawInput) {
-          parts.push(
-            escapeHtml(
-              typeof item.rawInput === "string"
-                ? item.rawInput
-                : JSON.stringify(item.rawInput, null, 2),
-            ),
-          );
-        }
-        for (const c of item.content || []) {
-          if (c.type === "diff") parts.push(renderDiffText(c));
-          else if (c.type === "text") parts.push(escapeHtml(c.text));
-          else parts.push(escapeHtml(JSON.stringify(c)));
-        }
-        const kindTag = TOOL_KIND_LABELS[item.toolKind] || "";
-        const prefix = kindTag ? `[${kindTag}] ` : "";
-        return `
-          <details class="activity-row">
-            <summary>
-              ${chevronSvg}
-              <span class="act-dot ${escapeHtml(item.status || "pending")}"></span>
-              ${toolKindIconSvg(item.toolKind)}
-              <span class="act-title">${escapeHtml(prefix + item.title)}</span>
-            </summary>
-            <div class="activity-body">${fileRow}${parts.join("\n\n") || "无输出"}</div>
-          </details>
-        `;
-      }
-      if (item.kind === "plan") {
-        const entries = (item.entries || [])
-          .map((e) => {
-            const mark = e.status === "completed" ? "✓" : e.status === "in_progress" ? "●" : "○";
-            return `<div>${mark} ${escapeHtml(e.content)}</div>`;
-          })
-          .join("");
-        return `
-          <details class="activity-row" open>
-            <summary>
-              ${chevronSvg}
-              <span class="act-dot running"></span>
-              <span class="act-title">执行计划 (${(item.entries || []).length})</span>
-            </summary>
-            <div class="activity-body">${entries}</div>
-          </details>
-        `;
-      }
-      return "";
-    })
-    .join("");
+    if (item.kind === "user") {
+      const isModel = item.author === "model";
+      const cls = isModel ? "user-bubble from-model" : "user-bubble";
+      const metaParts = [];
+      if (isModel) metaParts.push(`<span class="tag-model">Antigravity</span>`);
+      if (item.steering) metaParts.push(`<span>插话</span>`);
+      const imgsHtml =
+        Array.isArray(item.images) && item.images.length > 0
+          ? `<div class="user-images">${item.images
+              .map(
+                (img) =>
+                  `<img class="user-img-thumb" src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.name || "image")}" title="${escapeHtml(img.name || "附带图片")}" />`,
+              )
+              .join("")}</div>`
+          : "";
+      renderedChunks.push(`
+        <div class="user-turn">
+          ${metaParts.length ? `<div class="user-meta">${metaParts.join(" · ")}</div>` : ""}
+          <div class="${cls}">${imgsHtml}${renderMarkdownLite(item.text)}</div>
+        </div>
+      `);
+      continue;
+    }
+
+    if (item.kind === "assistant") {
+      const copyId = registerCopyText(item.text);
+      const modifiedFiles = collectTurnModifiedFiles(timelineItems, i);
+      const filesCardHtml =
+        !item.streaming && modifiedFiles.length > 0
+          ? `<div class="turn-files-card"><span class="turn-files-label">本轮改动 (${modifiedFiles.length})</span>${modifiedFiles
+              .map(
+                (p) =>
+                  `<button type="button" class="file-chip" data-open-file="${escapeHtml(p)}" title="${state.canMessageHost ? "在 Antigravity 中打开文件" : "复制文件路径"}">${escapeHtml(folderBaseName(p))}</button>`,
+              )
+              .join("")}</div>`
+          : "";
+      renderedChunks.push(`
+        <div class="assistant-turn">
+          <div class="assistant-body">${renderMarkdownLite(item.text)}</div>
+          ${filesCardHtml}
+          <div class="turn-actions">
+            <button type="button" class="mini-icon-btn" data-copy-id="${copyId}" title="复制">${copySvg}</button>
+            ${state.canMessageHost ? `<button type="button" class="mini-icon-btn" data-send-reply="${copyId}" title="发回 Antigravity 对话">${sendSvg}</button>` : ""}
+            ${item.streaming ? `<span class="hint">输出中…</span>` : ""}
+          </div>
+        </div>
+      `);
+      continue;
+    }
+
+    if (item.kind === "plan") {
+      const pKey = `plan:${item.id}`;
+      const isPlanOpen = state.openDetailKeys.has(pKey) || !state.closedDefaultDetailKeys.has(pKey);
+      const entries = (item.entries || [])
+        .map((e) => {
+          const mark = e.status === "completed" ? "✓" : e.status === "in_progress" ? "●" : "○";
+          return `<div>${mark} ${escapeHtml(e.content)}</div>`;
+        })
+        .join("");
+      renderedChunks.push(`
+        <details class="activity-row" data-detail-key="${escapeHtml(pKey)}" data-default-open="1" ${isPlanOpen ? "open" : ""}>
+          <summary>
+            ${chevronSvg}
+            <span class="act-dot running"></span>
+            <span class="act-title">执行计划 (${(item.entries || []).length})</span>
+          </summary>
+          <div class="activity-body">${entries}</div>
+        </details>
+      `);
+    }
+  }
+
+  const html = renderedChunks.join("");
 
   const errorHtml =
     s?.lastError && !isRunning
@@ -1130,9 +1406,42 @@ function renderTimeline() {
     : "";
 
   el.timeline.innerHTML = html + errorHtml + liveHtml;
-  if (nearBottom) {
+  if (nearBottom || switchedSession) {
     el.timelineScroll.scrollTop = el.timelineScroll.scrollHeight;
+    state.hasUnreadBelow = false;
+  } else {
+    state.hasUnreadBelow = true;
   }
+  updateScrollBottomBtn();
+}
+
+function formatPermissionDetail(current) {
+  const tc = current?.toolCall || {};
+  const raw = tc.rawInput;
+  const lines = [];
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    if (typeof raw.command === "string" && raw.command.trim()) {
+      lines.push(`执行命令：\n${raw.command.trim()}`);
+    } else if (typeof raw.cmd === "string" && raw.cmd.trim()) {
+      lines.push(`执行命令：\n${raw.cmd.trim()}`);
+    }
+    const pathVal = raw.path || raw.file_path || raw.target_file;
+    if (typeof pathVal === "string" && pathVal.trim()) {
+      lines.push(`目标文件：${pathVal.trim()}`);
+    }
+    if (typeof raw.cwd === "string" && raw.cwd.trim()) {
+      lines.push(`工作目录：${raw.cwd.trim()}`);
+    }
+  }
+  const locs = (tc.locations || []).map((l) => l?.path).filter(Boolean);
+  if (locs.length > 0) {
+    lines.push(`涉及路径：${locs.join(", ")}`);
+  }
+  if (lines.length > 0) {
+    return lines.join("\n\n");
+  }
+  const fallback = raw || tc.locations || tc;
+  return typeof fallback === "string" ? fallback : JSON.stringify(fallback, null, 2);
 }
 
 function formatPermissionOptionLabel(rawName) {
@@ -1182,9 +1491,7 @@ function renderPermissions() {
   const fullTitle = `需要批准 (${perms.length})：${current.toolCall?.title || current.toolCall?.kind || "操作"}`;
   el.permTitle.textContent = fullTitle;
   el.permTitle.title = fullTitle;
-  const detailObj = current.toolCall?.rawInput || current.toolCall?.locations || current.toolCall;
-  el.permDetail.textContent =
-    typeof detailObj === "string" ? detailObj : JSON.stringify(detailObj, null, 2);
+  el.permDetail.textContent = formatPermissionDetail(current);
 
   el.permActions.innerHTML = "";
   for (const opt of current.options || []) {
@@ -2453,11 +2760,147 @@ el.timeline.onclick = async (e) => {
   const starter = e.target.closest("[data-starter]");
   if (starter) {
     el.promptInput.value = starter.getAttribute("data-starter") || "";
+    autoResizePrompt();
     el.promptInput.focus();
   }
 };
 
+function autoResizePrompt() {
+  if (!el.promptInput) return;
+  el.promptInput.style.height = "auto";
+  const nextH = Math.min(160, Math.max(36, el.promptInput.scrollHeight));
+  el.promptInput.style.height = `${nextH}px`;
+}
+
+function renderComposerAttachments() {
+  if (!el.composerAttachments) return;
+  if (state.pendingImages.length === 0) {
+    el.composerAttachments.classList.remove("has-items");
+    el.composerAttachments.innerHTML = "";
+    return;
+  }
+  el.composerAttachments.classList.add("has-items");
+  el.composerAttachments.innerHTML = state.pendingImages
+    .map(
+      (img, idx) => `
+      <div class="attach-chip" title="${escapeHtml(img.name || "图片")}">
+        <img src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.name || "image")}" />
+        <button type="button" class="attach-remove" data-remove-img="${idx}" title="移除图片">×</button>
+      </div>
+    `,
+    )
+    .join("");
+}
+
+function readImageFileAsAttachment(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || !String(file.type || "").startsWith("image/")) {
+      reject(new Error("仅支持图片文件"));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.onload = () => {
+      const rawDataUrl = String(reader.result || "");
+      const img = new Image();
+      img.onerror = () => reject(new Error("图片解码失败"));
+      img.onload = () => {
+        const maxSide = 1600;
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (w > maxSide || h > maxSide) {
+          const ratio = Math.min(maxSide / w, maxSide / h);
+          w = Math.max(1, Math.round(w * ratio));
+          h = Math.max(1, Math.round(h * ratio));
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          const m = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
+          if (!m) return reject(new Error("图片格式不支持"));
+          return resolve({ name: file.name || "image.png", mimeType: m[1], data: m[2], dataUrl: rawDataUrl });
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const outMime = file.type === "image/jpeg" ? "image/jpeg" : "image/png";
+        const outUrl = canvas.toDataURL(outMime, 0.9);
+        const m = outUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
+        if (!m) return reject(new Error("图片编码失败"));
+        resolve({
+          name: file.name || `pasted.${outMime === "image/jpeg" ? "jpg" : "png"}`,
+          mimeType: m[1],
+          data: m[2],
+          dataUrl: outUrl,
+        });
+      };
+      img.src = rawDataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function appendImageFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => String(f.type || "").startsWith("image/"));
+  if (files.length === 0) return;
+  for (const f of files) {
+    if (state.pendingImages.length >= 4) {
+      showToast("最多支持同时附带 4 张图片");
+      break;
+    }
+    try {
+      const att = await readImageFileAsAttachment(f);
+      state.pendingImages.push(att);
+    } catch (err) {
+      showToast(err?.message || "添加图片失败");
+    }
+  }
+  renderComposerAttachments();
+}
+
+if (el.timelineScroll) {
+  el.timelineScroll.addEventListener("scroll", updateScrollBottomBtn);
+}
+if (el.scrollBottomBtn) {
+  el.scrollBottomBtn.onclick = () => {
+    state.hasUnreadBelow = false;
+    el.timelineScroll.scrollTo({ top: el.timelineScroll.scrollHeight, behavior: "smooth" });
+    updateScrollBottomBtn();
+  };
+}
+if (el.composerAttachments) {
+  el.composerAttachments.onclick = (e) => {
+    const rm = e.target.closest("[data-remove-img]");
+    if (!rm) return;
+    const idx = Number(rm.getAttribute("data-remove-img"));
+    if (Number.isInteger(idx) && idx >= 0 && idx < state.pendingImages.length) {
+      state.pendingImages.splice(idx, 1);
+      renderComposerAttachments();
+    }
+  };
+}
+if (el.imageAttachBtn && el.imageFileInput) {
+  el.imageAttachBtn.onclick = () => el.imageFileInput.click();
+  el.imageFileInput.onchange = async () => {
+    await appendImageFiles(el.imageFileInput.files);
+    el.imageFileInput.value = "";
+  };
+}
+
+el.promptInput.addEventListener("paste", async (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const imageFiles = items
+    .filter((it) => it.kind === "file" && String(it.type || "").startsWith("image/"))
+    .map((it) => it.getAsFile())
+    .filter(Boolean);
+  if (imageFiles.length > 0) {
+    e.preventDefault();
+    await appendImageFiles(imageFiles);
+  }
+});
+
 el.promptInput.oninput = () => {
+  autoResizePrompt();
   const val = el.promptInput.value;
   if (val.startsWith("/") && !val.includes(" ") && !val.includes("\n")) {
     state.slashHighlightIdx = 0;
@@ -2469,7 +2912,8 @@ el.promptInput.oninput = () => {
 
 async function submitPrompt(overrideText) {
   const text = (typeof overrideText === "string" ? overrideText : el.promptInput.value).trim();
-  if (!text) return;
+  const imgs = typeof overrideText === "string" ? [] : [...state.pendingImages];
+  if (!text && imgs.length === 0) return;
   if (!state.connected) {
     showToast("尚未连接到 MCP 宿主");
     return;
@@ -2477,22 +2921,34 @@ async function submitPrompt(overrideText) {
   closePopover();
   if (typeof overrideText !== "string") {
     el.promptInput.value = "";
+    autoResizePrompt();
   }
 
   const isRunning =
     !state.draftingNew &&
     (state.session?.status === "running" || state.session?.status === "waiting_permission");
 
-  state.optimisticUserText = text;
+  state.optimisticUserText = text || `（附带 ${imgs.length} 张图片）`;
+  state.optimisticImages = imgs;
   if (!state.runStartedAt) state.runStartedAt = Date.now();
   renderTimeline();
   updateRunTimer();
+
+  const imgPayload = imgs.map((img) => ({
+    name: img.name,
+    mimeType: img.mimeType,
+    data: img.data,
+  }));
 
   try {
     if (isRunning && state.activeSessionId) {
       await app.callServerTool({
         name: "codex_app_steer",
-        arguments: { sessionId: state.activeSessionId, prompt: text },
+        arguments: {
+          sessionId: state.activeSessionId,
+          prompt: text,
+          ...(imgPayload.length > 0 ? { images: imgPayload } : {}),
+        },
       });
       showToast("已发送插话");
     } else {
@@ -2503,7 +2959,7 @@ async function submitPrompt(overrideText) {
           name: "codex_start_session",
           arguments: {
             cwd: targetCwd,
-            title: text.slice(0, 28),
+            title: (text || "图片对话").slice(0, 28),
             modeId: state.draftModeId || undefined,
             modelId: state.draftModelId || undefined,
             effort: state.draftEffort || undefined,
@@ -2518,6 +2974,7 @@ async function submitPrompt(overrideText) {
         arguments: {
           sessionId: targetId || undefined,
           prompt: text,
+          ...(imgPayload.length > 0 ? { images: imgPayload } : {}),
           author: "user",
           wait: false,
         },
@@ -2526,10 +2983,16 @@ async function submitPrompt(overrideText) {
         state.activeSessionId = res.structuredContent.sessionId;
       }
     }
+    if (typeof overrideText !== "string") {
+      state.pendingImages = [];
+      renderComposerAttachments();
+    }
     state.optimisticUserText = null;
+    state.optimisticImages = [];
     await fetchSnapshot(state.activeSessionId);
   } catch (err) {
     state.optimisticUserText = null;
+    state.optimisticImages = [];
     state.runStartedAt = null;
     updateRunTimer();
     renderTimeline();

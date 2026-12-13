@@ -198,3 +198,79 @@ test("wait-turn.mjs 支持多会话 Fan-in (--mode any 与 --mode all)", async (
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("wait-turn.mjs 支持 --skip-permission 审批续听并在运行期注册 watches 锁文件", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-wait-perm-"));
+  try {
+    // 1. 首次 waiting_permission 立即返回并输出 --skip-permission 续听命令
+    await writeEvent(dataDir, "s_perm", {
+      turnId: "t_perm",
+      title: "审批测试",
+      status: "waiting_permission",
+      pendingPermissions: [
+        {
+          permissionId: "perm_old_1",
+          toolCall: { title: "Run npm test", kind: "execute" },
+          options: [{ optionId: "allow_once", name: "允许" }],
+        },
+      ],
+    });
+
+    const firstRes = await runWaitScript([
+      "--data-dir",
+      dataDir,
+      "--session",
+      "s_perm",
+      "--turn",
+      "t_perm",
+      "--timeout",
+      "5",
+    ]);
+    assert.equal(firstRes.code, 0);
+    assert.match(firstRes.stdout, /perm_old_1/);
+    assert.match(firstRes.stdout, /--skip-permission "perm_old_1"/);
+
+    // 2. 带上 --skip-permission perm_old_1 续听：跳过旧审批，运行期间存在 watches/*.json，直到 completed 才返回并清理锁文件
+    const resumePromise = runWaitScript([
+      "--data-dir",
+      dataDir,
+      "--session",
+      "s_perm",
+      "--turn",
+      "t_perm",
+      "--skip-permission",
+      "perm_old_1",
+      "--timeout",
+      "10",
+    ]);
+
+    // 轮询等待子进程启动并写入 watches 锁文件（避免 Windows 冷启动耗时抖动）
+    let watchFilesWhileRunning = [];
+    for (let i = 0; i < 40; i++) {
+      try {
+        watchFilesWhileRunning = await fs.readdir(path.join(dataDir, "watches"));
+        if (watchFilesWhileRunning.length === 1) break;
+      } catch {
+        // 忽略目录尚未创建
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(watchFilesWhileRunning.length, 1);
+
+    await writeEvent(dataDir, "s_perm", {
+      turnId: "t_perm",
+      title: "审批测试",
+      status: "completed",
+      summary: { assistantText: "侧边栏放行后顺利完成" },
+    });
+
+    const resumeRes = await resumePromise;
+    assert.equal(resumeRes.code, 0);
+    assert.match(resumeRes.stdout, /侧边栏放行后顺利完成/);
+
+    const watchFilesAfterExit = await fs.readdir(path.join(dataDir, "watches"));
+    assert.equal(watchFilesAfterExit.length, 0);
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

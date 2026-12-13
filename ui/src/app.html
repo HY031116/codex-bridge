@@ -651,6 +651,7 @@
         flex-direction: column;
         min-height: 0;
         background: var(--bg-main);
+        position: relative;
       }
 
       .main-header {
@@ -696,6 +697,58 @@
         overflow: hidden;
         text-overflow: ellipsis;
         flex-shrink: 1;
+      }
+      .header-watch-badge {
+        font-size: 10.5px;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        border: 1px solid rgba(96, 165, 250, 0.35);
+        color: var(--accent);
+        white-space: nowrap;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+      }
+      .header-watch-dot {
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: var(--accent);
+        animation: pulse 1.2s ease-in-out infinite;
+      }
+      .header-handoff-btn {
+        height: 26px;
+        padding: 0 7px;
+        border-radius: 7px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--fg-2);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+      }
+      .header-handoff-btn:hover {
+        background: var(--bg-hover);
+        color: var(--fg-1);
+      }
+      .header-handoff-btn.auto-on {
+        background: var(--ok-soft);
+        color: var(--ok);
+        border-color: rgba(52, 211, 153, 0.28);
+      }
+      @media (max-width: 560px) {
+        .header-handoff-text,
+        .header-watch-text {
+          display: none;
+        }
       }
       .main-header-right {
         display: flex;
@@ -983,6 +1036,20 @@
       .user-bubble p:last-child {
         margin-bottom: 0;
       }
+      .user-images {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 6px;
+      }
+      .user-img-thumb {
+        max-width: 140px;
+        max-height: 110px;
+        border-radius: 10px;
+        border: 1px solid var(--border-1);
+        object-fit: cover;
+        display: block;
+      }
 
       /* Codex 回复 */
       .assistant-turn {
@@ -1037,6 +1104,45 @@
         border: none;
         border-top: 1px solid var(--border-1);
         margin: 10px 0;
+      }
+      .assistant-body del {
+        opacity: 0.72;
+      }
+      .md-table-wrap {
+        margin: 8px 0;
+        overflow-x: auto;
+        border: 1px solid var(--border-1);
+        border-radius: 9px;
+        background: var(--bg-side);
+      }
+      .md-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+        line-height: 1.45;
+      }
+      .md-table th,
+      .md-table td {
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border-2);
+        border-right: 1px solid var(--border-2);
+        vertical-align: top;
+      }
+      .md-table th:last-child,
+      .md-table td:last-child {
+        border-right: none;
+      }
+      .md-table tr:last-child td {
+        border-bottom: none;
+      }
+      .md-table th {
+        background: var(--bg-surface);
+        font-weight: 600;
+        color: var(--fg-1);
+        white-space: nowrap;
+      }
+      .md-table td {
+        color: var(--fg-1);
       }
 
       .error-card {
@@ -1198,6 +1304,100 @@
         white-space: pre-wrap;
         word-break: break-word;
       }
+      details.activity-group > summary {
+        list-style: none;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 8px;
+        margin-left: -7px;
+        border-radius: 8px;
+        font-size: 12px;
+        color: var(--fg-2);
+        max-width: 100%;
+      }
+      details.activity-group > summary::-webkit-details-marker {
+        display: none;
+      }
+      details.activity-group > summary:hover {
+        background: var(--bg-hover);
+        color: var(--fg-1);
+      }
+      details.activity-group[open] > summary .act-chevron {
+        transform: rotate(90deg);
+      }
+      .activity-group-list {
+        margin: 4px 0 2px 9px;
+        padding-left: 11px;
+        border-left: 1px solid var(--border-1);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .turn-files-card {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 6px 9px;
+        border-radius: 9px;
+        border: 1px solid var(--border-2);
+        background: var(--bg-surface);
+        font-size: 11.5px;
+        color: var(--fg-2);
+      }
+      .turn-files-label {
+        font-size: 11px;
+        color: var(--fg-3);
+        font-weight: 500;
+      }
+      .timeline-area {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      .scroll-bottom-btn {
+        position: absolute;
+        right: 18px;
+        bottom: 14px;
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        border: 1px solid var(--border-1);
+        background: var(--bg-menu);
+        backdrop-filter: blur(10px);
+        color: var(--fg-1);
+        box-shadow: var(--shadow-sm);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        z-index: 15;
+        transition: transform 0.12s ease, background 0.14s ease;
+      }
+      .scroll-bottom-btn.show {
+        display: inline-flex;
+      }
+      .scroll-bottom-btn:hover {
+        background: var(--bg-active);
+        transform: translateY(-1px);
+      }
+      .scroll-bottom-dot {
+        position: absolute;
+        top: 3px;
+        right: 3px;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--accent);
+        display: none;
+      }
+      .scroll-bottom-btn.has-new .scroll-bottom-dot {
+        display: block;
+      }
       .file-link-row {
         display: flex;
         flex-wrap: wrap;
@@ -1327,16 +1527,73 @@
       .composer-box textarea {
         width: 100%;
         min-height: 36px;
-        max-height: 150px;
+        max-height: 160px;
         border: none;
         background: transparent;
         color: var(--fg-1);
         font-family: inherit;
         font-size: 13.5px;
         line-height: 1.5;
-        resize: vertical;
+        resize: none;
+        overflow-y: auto;
         outline: none;
         padding: 0 2px;
+      }
+      .composer-attachments {
+        display: none;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding-top: 2px;
+      }
+      .composer-attachments.has-items {
+        display: flex;
+      }
+      .attach-chip {
+        position: relative;
+        width: 54px;
+        height: 54px;
+        border-radius: 9px;
+        overflow: hidden;
+        border: 1px solid var(--border-1);
+        background: var(--bg-main);
+        flex-shrink: 0;
+      }
+      .attach-chip img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+      .attach-remove {
+        position: absolute;
+        top: 2px;
+        right: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        border: none;
+        background: rgba(0, 0, 0, 0.7);
+        color: #fff;
+        font-size: 11px;
+        line-height: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+      }
+      .thread-watch-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--accent);
+        flex-shrink: 0;
+      }
+      .project-count {
+        font-size: 10.5px;
+        color: var(--fg-3);
+        margin-left: auto;
+        padding-right: 2px;
+        flex-shrink: 0;
       }
       .composer-box textarea::placeholder {
         color: var(--fg-3);
@@ -1687,15 +1944,20 @@
               <span id="headerTitleText" class="header-title-text">新聊天</span>
               <span id="headerProjectBadge" class="header-project-badge" style="display:none"></span>
               <span id="headerWorktreeBadge" class="header-project-badge" style="display:none;color:var(--purple);border-color:rgba(196,181,253,0.28)"></span>
+              <span id="hostWatchBadge" class="header-watch-badge" style="display:none" title="Antigravity 正在后台事件监听此会话，完成或待审批时会自动唤醒">
+                <span class="header-watch-dot"></span>
+                <span class="header-watch-text">主对话监听中</span>
+              </span>
             </div>
           </div>
 
           <div class="main-header-right">
             <button id="headerQuotaPill" class="header-quota-pill" type="button" style="display:none" title="Codex 剩余额度（点击刷新）"></button>
-            <button id="autoHandoffBtn" class="icon-btn" type="button" title="自动回传：Codex 完成后自动将结果交棒回当前 Antigravity 对话">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <button id="autoHandoffBtn" class="header-handoff-btn" type="button" title="自动回传：Codex 完成后自动将结果交棒回当前 Antigravity 对话">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
               </svg>
+              <span class="header-handoff-text">自动回传</span>
             </button>
             <button id="attachCtxBtn" class="icon-btn" type="button" title="将 Codex 结果附加为下次对话上下文">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -1744,8 +2006,17 @@
           </div>
         </div>
 
-        <div id="timelineScroll" class="timeline-scroll">
-          <div id="timeline" class="col timeline"></div>
+        <div class="timeline-area">
+          <div id="timelineScroll" class="timeline-scroll">
+            <div id="timeline" class="col timeline"></div>
+          </div>
+          <button id="scrollBottomBtn" class="scroll-bottom-btn" type="button" title="回到底部">
+            <span class="scroll-bottom-dot"></span>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <polyline points="19 12 12 19 5 12"></polyline>
+            </svg>
+          </button>
         </div>
 
         <div id="permBanner" class="perm-banner">
@@ -1758,12 +2029,21 @@
 
         <div class="composer-wrap">
           <div class="col composer-box">
-            <textarea id="promptInput" placeholder="和 Codex 一起工作，输入 / 查看快捷命令"></textarea>
+            <div id="composerAttachments" class="composer-attachments"></div>
+            <textarea id="promptInput" placeholder="和 Codex 一起工作，支持粘贴图片、输入 / 查看快捷命令"></textarea>
+            <input id="imageFileInput" type="file" accept="image/*" multiple style="display:none" />
             <div class="composer-bar">
               <div class="composer-left">
                 <button id="slashBtn" class="icon-btn" type="button" title="快捷斜杠命令 (/)">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                     <line x1="15" y1="4" x2="9" y2="20"></line>
+                  </svg>
+                </button>
+                <button id="imageAttachBtn" class="icon-btn" type="button" title="附带图片（也支持 Ctrl+V 直接粘贴截图）">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+                    <circle cx="8.5" cy="8.5" r="1.5"></circle>
+                    <polyline points="21 15 16 10 5 21"></polyline>
                   </svg>
                 </button>
                 <button id="projectPickerBtn" class="picker-pill" type="button" style="display:none" title="选择工作项目">

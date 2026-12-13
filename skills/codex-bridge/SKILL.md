@@ -32,9 +32,10 @@ description: Use when collaborating with OpenAI Codex or when the user asks to o
 - **双写并发（避免互相覆盖代码）**：当主 Agent 也要修改当前仓库时，调用 `codex_start_session` 并传入 `isolateWorktree: true`（可选 `worktreeBranch`），为 Codex 自动开辟独立的临时 Git Worktree 分支。
 - **验收与清理**：Codex 完成后，调用 `codex_worktree(sessionId, action: "status")` 检视 diff 与提交；合并或采纳完毕后，调用 `codex_worktree(sessionId, action: "cleanup", deleteBranch: true)` 释放临时目录。
 
-### 4. 中途纠偏（Steer）与安全审批
+### 4. 中途纠偏（Steer）、审批不断线与工具分工
 - **中途纠偏**：任务进行中若发现方向需要微调，直接对同一个 `sessionId` 再次调用 `codex_send_prompt`，底层会自动走 `_session/steering` 注入引导，无需中断重启。
-- **安全审批红线**：当唤醒通知或结果提示 `waiting_permission` 时，**严禁私自批准高风险/破坏性操作**；必须向用户清晰展示 `permissionId`、`toolCall` 与可选项（或提醒用户在 Codex 侧边栏直接审批），待用户明确确认后调用 `codex_respond_permission`，随后可再次后台挂起 `waitCommand` 等待任务继续完成。
+- **审批不断线（防止侧边栏放行后失联）**：当 `waiting_permission` 唤醒你时，**严禁私自批准高风险/破坏性操作**；请向用户清晰展示 `permissionId`、`toolCall` 与可选项，并**立刻用 `run_command`（`WaitMsBeforeAsync: 500`）启动通知里附带的 `--skip-permission` 续听命令**，然后再结束本轮等用户决定。这样无论用户在侧边栏 UI 直接点“允许”，还是在对话里回复确认并由你调用 `codex_respond_permission`，任务完成或遇到下一条新审批时都会自动唤醒，绝不漏接。
+- **职责分工（减少审批打断）**：让 Codex 专注读写工作区文件与本地分析；涉及宿主专属 MCP（如 UE 编辑器控制、PIE 与截图验收）时优先由 Antigravity 原生调用，避免让 Codex 在终端拼 `curl`/`Invoke-WebRequest` 反复触发命令审批。
 
 ### 5. 工作区对齐与结构化交接
 - 调用 `codex_open_panel`、`codex_start_session` 或 `codex_send_prompt` 时务必传入当前对话的工作区 `cwd`。
