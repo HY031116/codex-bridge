@@ -52,8 +52,20 @@ const el = {
   sideRefreshBtn: document.getElementById("sideRefreshBtn"),
   newThreadBtn: document.getElementById("newThreadBtn"),
   sidebarList: document.getElementById("sidebarList"),
+  sideQuota: document.getElementById("sideQuota"),
+  quotaPlanBadge: document.getElementById("quotaPlanBadge"),
+  quotaRefreshBtn: document.getElementById("quotaRefreshBtn"),
+  quotaRows: document.getElementById("quotaRows"),
+  sideFooter: document.getElementById("sideFooter"),
+  accountStatusPill: document.getElementById("accountStatusPill"),
+  accountStatusDot: document.getElementById("accountStatusDot"),
+  accountStatusLabel: document.getElementById("accountStatusLabel"),
+  reconnectBtn: document.getElementById("reconnectBtn"),
   headerTitleText: document.getElementById("headerTitleText"),
   headerProjectBadge: document.getElementById("headerProjectBadge"),
+  headerWorktreeBadge: document.getElementById("headerWorktreeBadge"),
+  headerQuotaPill: document.getElementById("headerQuotaPill"),
+  autoHandoffBtn: document.getElementById("autoHandoffBtn"),
   attachCtxBtn: document.getElementById("attachCtxBtn"),
   syncBtn: document.getElementById("syncBtn"),
   configToggleBtn: document.getElementById("configToggleBtn"),
@@ -118,9 +130,18 @@ const state = {
   pollingTimer: null,
   inFlightPoll: false,
   connected: false,
+  authStatus: null,
+  authStale: false,
+  codexBinaryVersion: null,
+  rateLimits: null,
+  rateLimitsLoading: false,
+  reconnecting: false,
   canMessageHost: false,
   canUpdateContext: false,
   canOpenLinks: false,
+  autoHandoff: false,
+  prevSessionStatus: new Map(),
+  lastAutoHandoffKey: new Map(),
   lastRenderedSignature: "",
   toastTimer: null,
 };
@@ -283,6 +304,28 @@ function collectKnownProjects() {
   return Array.from(map.values());
 }
 
+function sanitizeDraftConfigFromOptions() {
+  if (!Array.isArray(state.defaultConfigOptions) || state.defaultConfigOptions.length === 0) return;
+  const modelOpt = state.defaultConfigOptions.find(
+    (o) => o.id === "model" || o.category === "model",
+  );
+  if (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length > 0) {
+    const validModels = flattenConfigOptions(modelOpt).map((o) => o.value);
+    if (state.draftModelId && !validModels.includes(state.draftModelId)) {
+      state.draftModelId = modelOpt.currentValue || validModels[0] || "";
+    }
+  }
+  const effortOpt = state.defaultConfigOptions.find(
+    (o) => o.id === "reasoning_effort" || o.category === "thought_level",
+  );
+  if (effortOpt && Array.isArray(effortOpt.options) && effortOpt.options.length > 0) {
+    const validEfforts = flattenConfigOptions(effortOpt).map((o) => o.value);
+    if (state.draftEffort && !validEfforts.includes(state.draftEffort)) {
+      state.draftEffort = effortOpt.currentValue || validEfforts[0] || "";
+    }
+  }
+}
+
 function applyProjectDefaults(cwd) {
   const map = state.projectPrefs.projectDefaults || {};
   const matchedKey = Object.keys(map).find((k) => pathKey(k) === pathKey(cwd));
@@ -291,6 +334,7 @@ function applyProjectDefaults(cwd) {
     if (map[matchedKey]?.modelId) state.draftModelId = map[matchedKey].modelId;
     if (map[matchedKey]?.effort) state.draftEffort = map[matchedKey].effort;
   }
+  sanitizeDraftConfigFromOptions();
 }
 
 const checkSvg = `<svg class="popover-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
@@ -408,8 +452,30 @@ function applyServerSnapshot(payload) {
   if (payload.pluginRoot) {
     state.pluginRoot = payload.pluginRoot;
   }
+  if (payload.authStatus !== undefined) {
+    state.authStatus = payload.authStatus;
+  }
+  if (payload.authStale !== undefined) {
+    state.authStale = Boolean(payload.authStale);
+  }
+  if (payload.codexBinaryVersion !== undefined) {
+    state.codexBinaryVersion = payload.codexBinaryVersion;
+  }
+  if (payload.rateLimits !== undefined) {
+    state.rateLimits = payload.rateLimits;
+  }
+  if (payload.rateLimitsLoading !== undefined) {
+    state.rateLimitsLoading = Boolean(payload.rateLimitsLoading);
+  }
   if (Array.isArray(payload.workspaceRoots)) {
     state.workspaceRoots = payload.workspaceRoots;
+  }
+  if (Array.isArray(payload.defaultConfigOptions) && payload.defaultConfigOptions.length > 0) {
+    state.defaultConfigOptions = payload.defaultConfigOptions;
+    sanitizeDraftConfigFromOptions();
+  }
+  if (payload.projectPrefs) {
+    state.projectPrefs = payload.projectPrefs;
   }
   if (payload.defaultCwd) {
     const prevDefault = state.defaultCwd;
@@ -419,12 +485,6 @@ function applyServerSnapshot(payload) {
       applyProjectDefaults(state.selectedCwd);
     }
   }
-  if (Array.isArray(payload.defaultConfigOptions) && payload.defaultConfigOptions.length > 0) {
-    state.defaultConfigOptions = payload.defaultConfigOptions;
-  }
-  if (payload.projectPrefs) {
-    state.projectPrefs = payload.projectPrefs;
-  }
   if (Array.isArray(payload.sessions)) {
     state.sessions = payload.sessions;
   }
@@ -433,15 +493,42 @@ function applyServerSnapshot(payload) {
       state.activeSessionId = payload.activeSessionId;
     }
     if (payload.session !== undefined) {
-      state.session = payload.session;
-      if (payload.session?.sessionId) {
-        state.activeSessionId = payload.session.sessionId;
-        el.titleInput.value = payload.session.title || "";
+      const s = payload.session;
+      const sid = s?.sessionId;
+      const prevStatus = sid ? state.prevSessionStatus.get(sid) : undefined;
+      state.session = s;
+      if (sid) {
+        state.activeSessionId = sid;
+        el.titleInput.value = s.title || "";
+        state.prevSessionStatus.set(sid, s.status || "idle");
       }
-      if (payload.session?.status === "running" && !state.runStartedAt) {
+      if (s?.status === "running" && !state.runStartedAt) {
         state.runStartedAt = Date.now();
-      } else if (payload.session?.status !== "running") {
+      } else if (s?.status !== "running") {
         state.runStartedAt = null;
+      }
+
+      // 开启“自动回传”时，检测到会话从运行中/审批中完成为 idle，自动把结构化交接摘要发回主对话
+      if (
+        state.autoHandoff &&
+        state.canMessageHost &&
+        s &&
+        sid &&
+        (prevStatus === "running" || prevStatus === "waiting_permission") &&
+        s.status === "idle"
+      ) {
+        const lastAssistant = [...(s.timeline || [])].reverse().find((i) => i.kind === "assistant");
+        const handoffKey = `${sid}:${lastAssistant?.id || s.lastTurnId || s.updatedAt}`;
+        if (lastAssistant?.text && state.lastAutoHandoffKey.get(sid) !== handoffKey) {
+          state.lastAutoHandoffKey.set(sid, handoffKey);
+          void app
+            .sendMessage({
+              role: "user",
+              content: [{ type: "text", text: buildStructuredHandoffText(s) }],
+            })
+            .then(() => showToast("已自动将 Codex 结果回传给 Antigravity"))
+            .catch(() => {});
+        }
       }
     }
   }
@@ -647,6 +734,16 @@ function renderHeaderAndControls() {
     el.headerProjectBadge.style.display = "none";
   }
 
+  if (!isDraft && s?.worktree?.branch) {
+    el.headerWorktreeBadge.style.display = "inline-block";
+    el.headerWorktreeBadge.textContent = `⎇ ${s.worktree.branch}`;
+    el.headerWorktreeBadge.title = `隔离 Worktree: ${s.worktree.worktreePath}`;
+  } else {
+    el.headerWorktreeBadge.style.display = "none";
+    el.headerWorktreeBadge.textContent = "";
+    el.headerWorktreeBadge.title = "";
+  }
+
   const st = s?.status || "idle";
   const isRunning = !isDraft && (st === "running" || st === "waiting_permission");
   el.stopBtn.style.display = isRunning ? "inline-flex" : "none";
@@ -655,6 +752,8 @@ function renderHeaderAndControls() {
     : "和 Codex 一起工作，输入 / 查看快捷命令";
 
   // 严格按宿主能力显示/隐藏（如左侧全局视图没有关联对话，隐藏对话联动按钮）
+  el.autoHandoffBtn.style.display = state.canMessageHost ? "inline-flex" : "none";
+  el.autoHandoffBtn.classList.toggle("auto-on", Boolean(state.autoHandoff));
   el.syncBtn.style.display = state.canMessageHost ? "inline-flex" : "none";
   el.syncBtn.disabled = isDraft;
   el.attachCtxBtn.style.display = state.canUpdateContext ? "inline-flex" : "none";
@@ -996,8 +1095,157 @@ function renderPermissions() {
   }
 }
 
+function formatResetShort(resetsAtMs) {
+  if (!resetsAtMs || !Number.isFinite(resetsAtMs)) return "";
+  const d = new Date(resetsAtMs);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function formatResetFull(resetsAtMs) {
+  if (!resetsAtMs || !Number.isFinite(resetsAtMs)) return "";
+  const d = new Date(resetsAtMs);
+  return d.toLocaleString([], {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function quotaLevelClass(leftPercent, exhausted = false) {
+  if (exhausted || leftPercent <= 10) return "err";
+  if (leftPercent <= 30) return "warn";
+  return "";
+}
+
+function renderQuotaDisplay() {
+  const rl = state.rateLimits;
+  const isApiKey = state.authStatus?.type === "api-key";
+  if (el.sideQuota) {
+    if (!state.connected || (isApiKey && !rl)) {
+      el.sideQuota.style.display = "none";
+    } else if (!rl) {
+      el.sideQuota.style.display = "flex";
+      if (el.quotaPlanBadge) el.quotaPlanBadge.style.display = "none";
+      if (el.quotaRows) {
+        el.quotaRows.innerHTML = `<div class="hint">${state.rateLimitsLoading ? "正在获取额度…" : "暂无额度数据（点击右上刷新）"}</div>`;
+      }
+    } else {
+      el.sideQuota.style.display = "flex";
+      if (el.quotaPlanBadge) {
+        const badgeText = rl.credits?.unlimited
+          ? "无限"
+          : rl.credits?.hasCredits && Number(rl.credits.balance) > 0
+            ? `$${rl.credits.balance}`
+            : rl.planType || "";
+        if (badgeText) {
+          el.quotaPlanBadge.textContent = badgeText;
+          el.quotaPlanBadge.style.display = "inline-block";
+        } else {
+          el.quotaPlanBadge.style.display = "none";
+        }
+      }
+
+      const windows = [rl.primary, rl.secondary].filter(Boolean);
+      const exhausted = rl.ordinaryUsageAllowed === false || Boolean(rl.spendControlReached);
+      if (el.quotaRows) {
+        if (windows.length === 0) {
+          el.quotaRows.innerHTML = `<div class="hint">${rl.credits?.unlimited ? "无限制额度" : "已连接账号"}</div>`;
+        } else {
+          el.quotaRows.innerHTML = windows
+            .map((w) => {
+              const cls = quotaLevelClass(w.leftPercent, exhausted);
+              const shortReset = formatResetShort(w.resetsAtMs);
+              const fullReset = formatResetFull(w.resetsAtMs);
+              const title = `${w.windowLabel} 窗口：剩余 ${w.leftPercent}%（已用 ${w.usedPercent}%）${fullReset ? `，${fullReset} 重置` : ""}`;
+              return `
+                <div class="quota-row" title="${escapeHtml(title)}">
+                  <span class="quota-label">${escapeHtml(w.windowLabel)}</span>
+                  <div class="quota-bar"><div class="quota-bar-fill ${cls}" style="width:${w.leftPercent}%"></div></div>
+                  <span class="quota-val">${w.leftPercent}%${shortReset ? `<span class="quota-reset">${escapeHtml(shortReset)}</span>` : ""}</span>
+                </div>
+              `;
+            })
+            .join("");
+        }
+      }
+    }
+  }
+
+  if (el.quotaRefreshBtn) {
+    el.quotaRefreshBtn.disabled = !state.connected || state.rateLimitsLoading;
+  }
+
+  if (el.headerQuotaPill) {
+    if (!state.connected || !rl) {
+      el.headerQuotaPill.style.display = "none";
+    } else {
+      const windows = [rl.primary, rl.secondary].filter(Boolean);
+      if (windows.length === 0) {
+        el.headerQuotaPill.style.display = "none";
+      } else {
+        const exhausted = rl.ordinaryUsageAllowed === false || Boolean(rl.spendControlReached);
+        const minLeft = Math.min(...windows.map((w) => w.leftPercent));
+        const levelCls = quotaLevelClass(minLeft, exhausted);
+        el.headerQuotaPill.className = `header-quota-pill ${levelCls}`.trim();
+        el.headerQuotaPill.textContent = windows
+          .map((w) => `${w.windowLabel} ${w.leftPercent}%`)
+          .join(" · ");
+        el.headerQuotaPill.title = windows
+          .map((w) => {
+            const fullReset = formatResetFull(w.resetsAtMs);
+            return `${w.windowLabel}：剩余 ${w.leftPercent}%（已用 ${w.usedPercent}%）${fullReset ? ` · 重置 ${fullReset}` : ""}`;
+          })
+          .join("\n") + "\n点击刷新额度";
+        el.headerQuotaPill.style.display = "inline-flex";
+      }
+    }
+  }
+}
+
+function renderAccountFooter() {
+  if (!el.sideFooter || !el.accountStatusDot || !el.accountStatusLabel) return;
+  const auth = state.authStatus;
+  const ver = state.codexBinaryVersion ? ` · CLI ${state.codexBinaryVersion}` : "";
+  const isUnauth = auth?.type === "unauthenticated" || auth?.type === "none";
+
+  el.sideFooter.classList.toggle("stale", Boolean(state.authStale));
+  el.accountStatusDot.className = "account-dot";
+
+  if (!state.connected) {
+    el.accountStatusDot.classList.add("off");
+    el.accountStatusLabel.textContent = "未连接";
+    el.accountStatusPill.title = "尚未连接到 Codex";
+  } else if (state.authStale) {
+    el.accountStatusDot.classList.add("warn");
+    el.accountStatusLabel.textContent = "检测到切号 · 点击重连";
+    el.accountStatusPill.title = `检测到外部账号切换（当前仍使用旧进程${ver}），请点击右侧重连刷新模型权限`;
+  } else if (isUnauth) {
+    el.accountStatusDot.classList.add("warn");
+    el.accountStatusLabel.textContent = "未登录 Codex";
+    el.accountStatusPill.title = `请在 Codex 中登录后点击右侧重连${ver}`;
+  } else if (auth?.label) {
+    el.accountStatusLabel.textContent = auth.label;
+    el.accountStatusPill.title = `当前账号：${auth.label}${ver}`;
+  } else {
+    el.accountStatusLabel.textContent = `Codex 已连接${ver}`;
+    el.accountStatusPill.title = `Codex 已连接${ver}`;
+  }
+
+  if (el.reconnectBtn) {
+    el.reconnectBtn.disabled = !state.connected || state.reconnecting;
+  }
+}
+
 function render() {
   renderSidebar();
+  renderQuotaDisplay();
+  renderAccountFooter();
   renderHeaderAndControls();
   renderConfigDrawer();
   renderTimeline();
@@ -1402,13 +1650,66 @@ el.addProjectInput.onkeydown = (e) => {
   }
 };
 
+async function refreshQuota({ forceRefresh = true, silent = false } = {}) {
+  if (!state.connected || state.rateLimitsLoading) return;
+  state.rateLimitsLoading = true;
+  renderQuotaDisplay();
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_rate_limits",
+      arguments: { forceRefresh },
+    });
+    if (res?.structuredContent) {
+      applyServerSnapshot(res.structuredContent);
+    }
+    if (!silent) {
+      showToast(state.rateLimits ? "已刷新 Codex 额度" : "暂未获取到额度信息");
+    }
+  } catch (err) {
+    if (!silent) showToast(err?.message || "刷新额度失败");
+  } finally {
+    state.rateLimitsLoading = false;
+    renderQuotaDisplay();
+  }
+}
+
+if (el.quotaRefreshBtn) {
+  el.quotaRefreshBtn.onclick = () => refreshQuota({ forceRefresh: true, silent: false });
+}
+if (el.headerQuotaPill) {
+  el.headerQuotaPill.onclick = () => refreshQuota({ forceRefresh: true, silent: false });
+}
+
 el.sideRefreshBtn.onclick = async () => {
   if (!state.connected) {
     showToast("正在连接服务...");
     return;
   }
   await fetchSnapshot(state.activeSessionId, { includeRemote: true });
-  showToast("已同步 Codex 会话");
+  void refreshQuota({ forceRefresh: true, silent: true });
+  showToast("已同步 Codex 会话与账号模型");
+};
+
+el.reconnectBtn.onclick = async () => {
+  if (!state.connected || state.reconnecting) return;
+  state.reconnecting = true;
+  renderAccountFooter();
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_reconnect",
+      arguments: state.activeSessionId ? { sessionId: state.activeSessionId } : {},
+    });
+    if (res?.structuredContent) {
+      applyServerSnapshot(res.structuredContent);
+    }
+    const label = state.authStatus?.label ? `（${state.authStatus.label}）` : "";
+    showToast(`已重连 Codex${label}`);
+  } catch (err) {
+    showToast(err?.message || "重连失败");
+  } finally {
+    state.reconnecting = false;
+    renderAccountFooter();
+  }
 };
 
 el.newThreadBtn.onclick = () => startNewDraft(state.defaultCwd, false);
@@ -1808,19 +2109,56 @@ el.stopBtn.onclick = async () => {
   }
 };
 
-el.attachCtxBtn.onclick = async () => {
-  if (!state.canUpdateContext || !state.session) return;
-  const latest = [...(state.session.timeline || [])]
+/**
+ * 组装结构化交接文本（包含会话标识、隔离分支、改动文件列表与最新输出），便于 Antigravity 精准接棒。
+ */
+function buildStructuredHandoffText(session) {
+  if (!session) return "";
+  const latest = [...(session.timeline || [])]
     .reverse()
     .find((i) => i.kind === "assistant")?.text;
-  const text = latest
-    ? `Codex 会话「${state.session.title}」最新结论：\n${latest}`
-    : `当前关联 Codex 会话：${state.session.title} (${state.session.sessionId})`;
+
+  const modifiedFiles = new Set(session.lastTurnSummary?.modifiedFiles || []);
+  if (modifiedFiles.size === 0) {
+    for (const item of session.timeline || []) {
+      if (item.kind === "tool_call" && Array.isArray(item.content)) {
+        for (const c of item.content) {
+          if (c?.type === "diff" && c.path) modifiedFiles.add(c.path);
+        }
+      }
+    }
+  }
+
+  const headerLines = [`[Codex 交接] 会话「${session.title}」(${session.sessionId})`];
+  if (session.worktree?.branch) {
+    headerLines.push(`隔离分支: ${session.worktree.branch} (${session.worktree.worktreePath})`);
+  } else if (session.cwd) {
+    headerLines.push(`工作区: ${session.cwd}`);
+  }
+  if (modifiedFiles.size > 0) {
+    headerLines.push(`改动文件: ${Array.from(modifiedFiles).join(", ")}`);
+  }
+
+  if (latest) {
+    return `${headerLines.join("\n")}\n\n最新结论：\n${latest}`;
+  }
+  return `${headerLines.join("\n")}\n\n请调用 codex_get_session 获取最新完整进度。`;
+}
+
+el.autoHandoffBtn.onclick = () => {
+  state.autoHandoff = !state.autoHandoff;
+  el.autoHandoffBtn.classList.toggle("auto-on", state.autoHandoff);
+  showToast(state.autoHandoff ? "已开启：Codex 完成后自动回传结果" : "已关闭自动回传");
+};
+
+el.attachCtxBtn.onclick = async () => {
+  if (!state.canUpdateContext || !state.session) return;
+  const text = buildStructuredHandoffText(state.session);
   try {
     await app.updateModelContext({
       content: [{ type: "text", text }],
     });
-    showToast("已附加为下次发送上下文");
+    showToast("已附加结构化上下文");
   } catch (err) {
     showToast(err?.message || "附加上下文失败");
   }
@@ -1828,20 +2166,15 @@ el.attachCtxBtn.onclick = async () => {
 
 el.syncBtn.onclick = async () => {
   if (!state.canMessageHost || !state.session) return;
-  const latest = [...(state.session.timeline || [])]
-    .reverse()
-    .find((i) => i.kind === "assistant")?.text;
-  const body = latest
-    ? `[Codex 会话 ${state.session.title} (${state.session.sessionId}) 最新输出]\n\n${latest}`
-    : `请查看我在 Codex 会话 ${state.session.sessionId} 中的最新操作进展（调用 codex_get_session 获取详情）。`;
+  const body = buildStructuredHandoffText(state.session);
   try {
     await app.sendMessage({
       role: "user",
       content: [{ type: "text", text: body }],
     });
-    showToast("已发送到 Antigravity");
+    showToast("已交棒回 Antigravity");
   } catch (err) {
-    showToast(err?.message || "同步失败");
+    showToast(err?.message || "交棒失败");
   }
 };
 
@@ -1870,6 +2203,9 @@ app.onhostcontextchanged = (ctx) => {
     state.canUpdateContext = Boolean(caps?.updateModelContext);
     state.canOpenLinks = Boolean(caps?.openLinks);
     await fetchSnapshot(state.activeSessionId, { includeRemote: true, hydrate: true });
+    if (!state.rateLimits) {
+      void refreshQuota({ forceRefresh: false, silent: true });
+    }
   } catch (err) {
     showToast(err?.message || "连接宿主失败");
   }

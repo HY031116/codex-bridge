@@ -3,20 +3,39 @@ name: codex-bridge
 description: Use when collaborating with OpenAI Codex or when the user asks to open, inspect, continue, or review tasks in the Codex side-pane console (`codex-bridge`).
 ---
 
-# Codex Bridge Collaboration Skill
+# Codex Bridge 现代异步协作规范
 
-`codex-bridge` exposes a shared ACP-backed Codex session pool to both Antigravity (via MCP tools) and the user (via the Codex side-pane / sidebar UI).
+`codex-bridge` 基于 ACP（Agent Client Protocol）向 Antigravity 与侧边栏 UI 暴露共享 Codex 会话池，支持**事件驱动异步唤醒**、**多任务并行（Fan-out / Fan-in）**、**Git Worktree 目录隔离**以及**中途纠偏（Steer）**。
 
-## When to use
+## 何时使用
 
-- The user asks you to consult, delegate to, or collaborate with Codex (e.g., second-opinion code review, independent debugging, parallel analysis, or continuing a session the user started in the Codex sidebar).
-- The user asks to open the Codex sidebar/console (`codex_open_panel`).
+- 用户要求让 Codex 协助代码审查、独立排查、并行写测试/重构，或接续侧边栏中已有的 Codex 会话。
+- 用户要求打开 Codex 控制台（`codex_open_panel`）。
 
-## Workflow
+## 核心协作工作流
 
-1. **Pass the active workspace `cwd`** when calling `codex_open_panel`, `codex_start_session`, or `codex_send_prompt` so the Codex console automatically aligns its default project directory with the current Antigravity conversation.
-2. **Check shared sessions first** with `codex_list_sessions` if the user refers to an ongoing Codex conversation, or call `codex_open_panel` if they want the Codex UI visible in the side pane.
-2. **Respect safety defaults**:
-   - For read-only code review or analysis, start or switch the session to `read-only` via `codex_start_session` / `codex_set_config`.
-   - When `codex_send_prompt` returns `outcome: "waiting_permission"`, do **not** auto-approve destructive or sensitive operations silently: present the pending permission details (`permissionId`, `toolCall`, `options`) clearly to the user (or remind them they can approve directly in the Codex side pane) and only call `codex_respond_permission` after explicit user confirmation.
-3. **Share context clearly**: Summarize Codex's findings or diffs back to the user rather than dumping raw logs, and mention the `sessionId` if the user may want to pick it up in the Codex side pane.
+### 1. 默认异步事件驱动流（不原地干等）
+- **派发中长任务**：调用 `codex_send_prompt`（默认 `wait: false`）秒级返回 `sessionId`、`turnId` 与 `waitCommand`。
+- **挂起零 Token 唤醒**：立刻用 `run_command`（设置 `WaitMsBeforeAsync: 500`）在后台运行工具返回的 `waitCommand`：
+  - 然后你**可以立刻继续推进自己的工作**（或告知用户已派发任务并等待通知），**严禁循环轮询 `codex_get_session`**。
+  - 当 Codex **完成**、**卡在安全审批**或**发生异常**时，后台进程会立刻退出并输出结构化交接摘要，系统会自动唤醒你。
+- **快问例外**：只有明确几秒内即可完成的纯咨询/极小问题，才传 `wait: true` 同步等待。
+
+### 2. 多任务并行（Fan-out / Fan-in）
+- 可以同时创建并派发多个独立 Codex 会话（例如一个 `read-only` 审查安全，一个隔离 worktree 补写测试）。
+- 将多个 `--session` 合并到一次 `wait-turn.mjs` 调用中：
+  - `--mode any`：任一会话完成或触发审批即刻唤醒（适合流水线接力）；
+  - `--mode all`：任一会话触发审批立即唤醒，否则等所有会话全部完成后汇总返回。
+
+### 3. 读写分离与 Git Worktree 隔离（防并发冲突）
+- **只读审查/分析**：创建或切换会话为 `modeId: "read-only"`，与主 Agent 零冲突并行工作。
+- **双写并发（避免互相覆盖代码）**：当主 Agent 也要修改当前仓库时，调用 `codex_start_session` 并传入 `isolateWorktree: true`（可选 `worktreeBranch`），为 Codex 自动开辟独立的临时 Git Worktree 分支。
+- **验收与清理**：Codex 完成后，调用 `codex_worktree(sessionId, action: "status")` 检视 diff 与提交；合并或采纳完毕后，调用 `codex_worktree(sessionId, action: "cleanup", deleteBranch: true)` 释放临时目录。
+
+### 4. 中途纠偏（Steer）与安全审批
+- **中途纠偏**：任务进行中若发现方向需要微调，直接对同一个 `sessionId` 再次调用 `codex_send_prompt`，底层会自动走 `_session/steering` 注入引导，无需中断重启。
+- **安全审批红线**：当唤醒通知或结果提示 `waiting_permission` 时，**严禁私自批准高风险/破坏性操作**；必须向用户清晰展示 `permissionId`、`toolCall` 与可选项（或提醒用户在 Codex 侧边栏直接审批），待用户明确确认后调用 `codex_respond_permission`，随后可再次后台挂起 `waitCommand` 等待任务继续完成。
+
+### 5. 工作区对齐与结构化交接
+- 调用 `codex_open_panel`、`codex_start_session` 或 `codex_send_prompt` 时务必传入当前对话的工作区 `cwd`。
+- 向用户汇报结果时，优先提炼结论、改动文件与验证状态，并附上 `sessionId` 方便用户在侧边栏随时接管。

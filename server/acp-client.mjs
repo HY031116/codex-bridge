@@ -1,7 +1,9 @@
 // ACP 客户端管理器：负责启动并维护 codex-acp 子进程、共享会话池、事件流归并以及权限审批队列。
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
@@ -47,7 +49,109 @@ export function resolveCodexAcpLaunch() {
 }
 
 /**
- * 解析 codex --version 输出中的主次修订号，用于在多份本机二进制中选出最新版。
+ * 解析 Codex 配置目录（优先 CODEX_HOME，否则回退到 ~/.codex）。
+ */
+function resolveCodexHomeDir() {
+  return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+}
+
+/**
+ * 读取磁盘中 Codex 账号与全局状态非敏感指纹，用于检测外部（如 Codex Desktop / CLI）切号。
+ * 注意：仅计算摘要与读取 account_id/auth_mode，绝不保存或输出明文凭据。
+ */
+export function readDiskAuthFingerprint(codexHome = resolveCodexHomeDir()) {
+  const parts = [];
+  let accountId = null;
+  let authMode = null;
+
+  try {
+    const authPath = path.join(codexHome, "auth.json");
+    if (fs.existsSync(authPath)) {
+      const buf = fs.readFileSync(authPath);
+      const hash = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16);
+      parts.push(`auth:${hash}`);
+      try {
+        const parsed = JSON.parse(buf.toString("utf-8"));
+        authMode = parsed?.auth_mode || (parsed?.OPENAI_API_KEY ? "api_key" : null);
+        accountId = parsed?.tokens?.account_id ?? null;
+      } catch {
+        // 忽略损坏 JSON，仅保留文件内容哈希
+      }
+    }
+  } catch {
+    // 不可读时忽略
+  }
+
+  try {
+    const gsPath = path.join(codexHome, ".codex-global-state.json");
+    if (fs.existsSync(gsPath)) {
+      const gs = JSON.parse(fs.readFileSync(gsPath, "utf-8"));
+      const owner = gs?.["electron-renderer-content-owner"] || "";
+      const gsAccountId =
+        (owner && gs?.[`electron-owner-atoms:${owner}`]?.["local-document-identity"]?.accountId) ||
+        "";
+      if (owner || gsAccountId) {
+        parts.push(`gs:${owner}:${gsAccountId}`);
+        if (!accountId && gsAccountId) accountId = gsAccountId;
+      }
+    }
+  } catch {
+    // 忽略全局状态读取失败
+  }
+
+  if (parts.length === 0) return null;
+  return {
+    fingerprint: parts.join("|"),
+    accountId,
+    authMode,
+  };
+}
+
+/**
+ * 从 ~/.codex/config.toml 中提取 Codex Desktop 记录的 CODEX_CLI_PATH。
+ */
+function readCodexCliPathFromConfig(codexHome = resolveCodexHomeDir()) {
+  try {
+    const configPath = path.join(codexHome, "config.toml");
+    if (!fs.existsSync(configPath)) return undefined;
+    const raw = fs.readFileSync(configPath, "utf-8");
+    const m = raw.match(/^\s*CODEX_CLI_PATH\s*=\s*(['"])([^'"]+)\1/m);
+    if (m && m[2] && fs.existsSync(m[2])) {
+      return m[2];
+    }
+  } catch {
+    // 忽略读取失败
+  }
+  return undefined;
+}
+
+/**
+ * 通过 PowerShell Get-AppxPackage 查询微软商店版 Codex Desktop 内置 codex.exe 路径（WindowsApps 不可 scandir 时尤为重要）。
+ */
+function findWindowsStoreCodexBinary() {
+  try {
+    const out = execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty InstallLocation)",
+      ],
+      { encoding: "utf-8", timeout: 2500, windowsHide: true },
+    ).trim();
+    if (out) {
+      const exe = path.join(out, "app", "resources", "codex.exe");
+      if (fs.existsSync(exe)) return exe;
+    }
+  } catch {
+    // 忽略 Appx 查询失败
+  }
+  return undefined;
+}
+
+/**
+ * 读取 codex --version 输出中的主次修订号，用于在多份本机二进制中选出最新版。
  */
 function readCodexBinaryVersion(exePath) {
   try {
@@ -67,6 +171,282 @@ function readCodexBinaryVersion(exePath) {
 }
 
 /**
+ * 将版本号元组格式化为可读字符串。
+ */
+function formatCodexVersion(tuple) {
+  if (!Array.isArray(tuple) || tuple.every((n) => !n)) return null;
+  return tuple.join(".");
+}
+
+/**
+ * 扁平化 ACP configOption 中的可用选项值列表（兼容分组 options）。
+ */
+function extractConfigOptionValues(configOptions, idOrCategory) {
+  if (!Array.isArray(configOptions)) return [];
+  const opt = configOptions.find(
+    (item) => item?.id === idOrCategory || item?.category === idOrCategory,
+  );
+  if (!opt || !Array.isArray(opt.options)) return [];
+  const values = [];
+  for (const entry of opt.options) {
+    if (Array.isArray(entry?.options)) {
+      for (const sub of entry.options) {
+        if (sub?.value !== undefined) values.push(sub.value);
+      }
+    } else if (entry?.value !== undefined) {
+      values.push(entry.value);
+    }
+  }
+  return values;
+}
+
+/**
+ * 将底层认证状态结构规范化为统一展示与指纹对象。
+ */
+function normalizeAuthStatus(raw) {
+  if (!raw || typeof raw !== "object") return null;
+
+  // 兼容 _auth/status_update 推送结构（使用 kind / account / label）与 authentication/status 结构（使用 type / email / name）
+  let type = "unknown";
+  let email = null;
+  let name = null;
+  let plan = null;
+
+  if (typeof raw.kind === "string") {
+    if (raw.kind === "account") {
+      type = "chat-gpt";
+      email =
+        typeof raw.account?.email === "string" && raw.account.email.trim()
+          ? raw.account.email.trim()
+          : null;
+      plan =
+        typeof raw.account?.plan === "string" && raw.account.plan.trim()
+          ? raw.account.plan.trim()
+          : null;
+      name = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : null;
+    } else if (raw.kind === "api_key") {
+      type = "api-key";
+    } else if (raw.kind === "gateway" || raw.kind === "external") {
+      type = "gateway";
+      name =
+        (typeof raw.detail === "string" && raw.detail.trim()) ||
+        (typeof raw.label === "string" && raw.label.trim()) ||
+        null;
+    } else if (raw.kind === "none") {
+      type = "unauthenticated";
+    }
+  } else {
+    type = String(raw.type || "unknown");
+    email = typeof raw.email === "string" && raw.email.trim() ? raw.email.trim() : null;
+    name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null;
+  }
+
+  let label = "未知认证";
+  if (type === "chat-gpt" || type === "chatgpt") {
+    const prefix = name && name.startsWith("ChatGPT") ? name : "ChatGPT";
+    label = email ? `${prefix} (${email})` : `${prefix} 已登录`;
+  } else if (type === "api-key" || type === "apiKey") {
+    label = "API Key";
+  } else if (type === "gateway") {
+    label = name ? `网关 (${name})` : "自定义网关";
+  } else if (type === "unauthenticated" || type === "none") {
+    label = "未登录";
+  }
+
+  return {
+    type,
+    email,
+    name,
+    plan,
+    label,
+    fingerprint: `${type}:${email || name || ""}`,
+  };
+}
+
+/**
+ * 格式化时间窗口标签（如 300 分钟 -> "5h"，10080 分钟 -> "周"）。
+ */
+function formatRateLimitWindowLabel(mins) {
+  if (typeof mins !== "number" || !Number.isFinite(mins) || mins <= 0) return "额度";
+  if (mins < 60) return `${Math.round(mins)}m`;
+  if (mins < 1440) return `${Math.round(mins / 60)}h`;
+  if (mins < 10080) return `${Math.round(mins / 1440)}d`;
+  return "周";
+}
+
+/**
+ * 规范化单个速率限制窗口字段（统一输出剩余百分比与毫秒级重置时间）。
+ */
+function normalizeRateLimitWindow(win) {
+  if (!win || typeof win !== "object") return null;
+  const usedRaw = Number(win.usedPercent);
+  const usedPercent = Number.isFinite(usedRaw) ? Math.max(0, Math.min(100, Math.round(usedRaw))) : 0;
+  const leftPercent = Math.max(0, Math.min(100, 100 - usedPercent));
+  const mins = typeof win.windowDurationMins === "number" ? win.windowDurationMins : null;
+  const rawResets = typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) ? win.resetsAt : null;
+  const resetsAtMs = rawResets !== null ? (rawResets < 1e12 ? rawResets * 1000 : rawResets) : null;
+
+  return {
+    usedPercent,
+    leftPercent,
+    windowDurationMins: mins,
+    windowLabel: formatRateLimitWindowLabel(mins),
+    resetsAtMs,
+  };
+}
+
+/**
+ * 将 codex app-server 的 account/rateLimits/read 响应规范化为前端可直接渲染的额度结构。
+ */
+export function normalizeRateLimits(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const byId = raw.rateLimitsByLimitId && typeof raw.rateLimitsByLimitId === "object"
+    ? Object.entries(raw.rateLimitsByLimitId).filter(([, v]) => v && typeof v === "object")
+    : [];
+  const entries = byId.length > 0
+    ? byId
+    : raw.rateLimits && typeof raw.rateLimits === "object"
+      ? [[raw.rateLimits.limitId || "codex", raw.rateLimits]]
+      : [];
+
+  if (entries.length === 0) return null;
+
+  const buckets = entries.map(([fallbackId, snap]) => {
+    const limitId = snap.limitId || fallbackId || "codex";
+    const limitName = snap.limitName || (limitId === "codex" ? "Codex" : limitId);
+    const primary = normalizeRateLimitWindow(snap.primary);
+    const secondary = normalizeRateLimitWindow(snap.secondary);
+    const credits = snap.credits && typeof snap.credits === "object"
+      ? {
+          hasCredits: Boolean(snap.credits.hasCredits),
+          unlimited: Boolean(snap.credits.unlimited),
+          balance: snap.credits.balance != null ? String(snap.credits.balance) : null,
+        }
+      : null;
+    const individualLimit = snap.individualLimit && typeof snap.individualLimit === "object"
+      ? {
+          used: snap.individualLimit.used ?? null,
+          limit: snap.individualLimit.limit ?? null,
+          remainingPercent:
+            typeof snap.individualLimit.remainingPercent === "number"
+              ? Math.max(0, Math.min(100, Math.round(snap.individualLimit.remainingPercent)))
+              : null,
+          resetsAtMs:
+            typeof snap.individualLimit.resetsAt === "number"
+              ? (snap.individualLimit.resetsAt < 1e12
+                  ? snap.individualLimit.resetsAt * 1000
+                  : snap.individualLimit.resetsAt)
+              : null,
+        }
+      : null;
+
+    return {
+      limitId,
+      limitName,
+      planType: snap.planType || null,
+      primary,
+      secondary,
+      credits,
+      individualLimit,
+      spendControlReached: Boolean(snap.spendControlReached),
+      rateLimitReachedType: snap.rateLimitReachedType || null,
+    };
+  });
+
+  const primaryBucket = buckets.find((b) => b.limitId === "codex") || buckets[0];
+  return {
+    accountId: raw.accountId || null,
+    ordinaryUsageAllowed: raw.ordinaryUsageAllowed !== false,
+    planType: primaryBucket?.planType || null,
+    primary: primaryBucket?.primary || null,
+    secondary: primaryBucket?.secondary || null,
+    credits: primaryBucket?.credits || null,
+    individualLimit: primaryBucket?.individualLimit || null,
+    spendControlReached: buckets.some((b) => b.spendControlReached),
+    buckets,
+    fetchedAt: Date.now(),
+  };
+}
+
+/**
+ * 通过本机 codex app-server 只读查询当前账号的速率限制与额度信息（不创建会话、零 token 消耗）。
+ */
+function readCodexRateLimitsViaBinary(exePath, timeoutMs = 6000) {
+  if (!exePath) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let child = null;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (child && !child.killed) {
+        try {
+          child.kill();
+        } catch {
+          // 忽略已退出
+        }
+      }
+      resolve(val);
+    };
+
+    try {
+      child = spawn(exePath, ["app-server"], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch {
+      finish(null);
+      return;
+    }
+
+    timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref?.();
+
+    let buf = "";
+    child.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf-8");
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id === 1) {
+            child.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", params: null })}\n`,
+            );
+          } else if (msg.id === 2) {
+            finish(msg.result ?? null);
+          }
+        } catch {
+          // 忽略非 JSON 行
+        }
+      }
+    });
+    child.on("error", () => finish(null));
+    child.on("exit", () => finish(null));
+
+    try {
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            capabilities: { experimentalApi: true },
+            clientInfo: { name: "codex-bridge", version: "1.0.0" },
+          },
+        })}\n`,
+      );
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/**
  * 比较两个三段式版本号元组。
  */
 function compareSemverTuple(a, b) {
@@ -77,7 +457,7 @@ function compareSemverTuple(a, b) {
 }
 
 /**
- * 扫描本机可用的 codex 可执行文件（包含 codex-acp 内置、全局 npm 与 Codex 桌面端），优先选用最高版本。
+ * 扫描本机可用的 codex 可执行文件（包含 codex-acp 内置、全局 npm、Codex 桌面端与 WindowsApps 商店版），优先选用最高版本。
  */
 export function resolveCodexBinaryPath() {
   if (process.env.CODEX_PATH) return process.env.CODEX_PATH;
@@ -85,53 +465,92 @@ export function resolveCodexBinaryPath() {
 
   const appData = process.env.APPDATA || "";
   const localAppData = process.env.LOCALAPPDATA || "";
+  const seen = new Set();
   const candidates = [];
+  const pushCandidate = (exePath) => {
+    if (!exePath || typeof exePath !== "string") return;
+    const resolved = path.resolve(exePath);
+    const key = resolved.toLowerCase();
+    if (seen.has(key)) return;
+    if (fs.existsSync(resolved)) {
+      seen.add(key);
+      candidates.push(resolved);
+    }
+  };
 
-  if (appData) {
-    const bundledExe = path.join(
-      appData,
-      "npm",
-      "node_modules",
-      "@agentclientprotocol",
-      "codex-acp",
-      "node_modules",
-      "@openai",
-      "codex-win32-x64",
-      "vendor",
-      "x86_64-pc-windows-msvc",
-      "bin",
-      "codex.exe",
-    );
-    if (fs.existsSync(bundledExe)) candidates.push(bundledExe);
+  // 1. Codex 桌面端写入 config.toml 的 CODEX_CLI_PATH（通常指向最新 WindowsApps 版本）
+  pushCandidate(readCodexCliPathFromConfig());
 
-    const globalExe = path.join(
-      appData,
-      "npm",
-      "node_modules",
-      "@openai",
-      "codex",
-      "node_modules",
-      "@openai",
-      "codex-win32-x64",
-      "vendor",
-      "x86_64-pc-windows-msvc",
-      "bin",
-      "codex.exe",
-    );
-    if (fs.existsSync(globalExe)) candidates.push(globalExe);
-  }
-
+  // 2. Microsoft Store AppX 包与 AppExecutionAlias
   if (localAppData) {
+    pushCandidate(path.join(localAppData, "Microsoft", "WindowsApps", "codex.exe"));
     const desktopBinRoot = path.join(localAppData, "OpenAI", "Codex", "bin");
     try {
       for (const entry of fs.readdirSync(desktopBinRoot, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
-        const exe = path.join(desktopBinRoot, entry.name, "codex.exe");
-        if (fs.existsSync(exe)) candidates.push(exe);
+        pushCandidate(path.join(desktopBinRoot, entry.name, "codex.exe"));
       }
     } catch {
-      // 未安装 Codex 桌面端时忽略
+      // 未安装旧版 Codex 桌面端缓存目录时忽略
     }
+  }
+
+  // 若配置里未包含 WindowsApps 路径，再尝试 Get-AppxPackage 兜底发现商店版
+  if (!candidates.some((p) => /\\WindowsApps\\OpenAI\.Codex_/i.test(p))) {
+    pushCandidate(findWindowsStoreCodexBinary());
+  }
+
+  // 3. npm 全局包与 codex-acp 内置二进制
+  if (appData) {
+    pushCandidate(
+      path.join(
+        appData,
+        "npm",
+        "node_modules",
+        "@agentclientprotocol",
+        "codex-acp",
+        "node_modules",
+        "@openai",
+        "codex-win32-x64",
+        "vendor",
+        "x86_64-pc-windows-msvc",
+        "bin",
+        "codex.exe",
+      ),
+    );
+    pushCandidate(
+      path.join(
+        appData,
+        "npm",
+        "node_modules",
+        "@openai",
+        "codex",
+        "node_modules",
+        "@openai",
+        "codex-win32-x64",
+        "vendor",
+        "x86_64-pc-windows-msvc",
+        "bin",
+        "codex.exe",
+      ),
+    );
+  }
+
+  // 4. PATH 中的 codex.exe（仅保留 .exe，避免匹配到 .ps1/.cmd）
+  try {
+    const whereOut = execFileSync("where.exe", ["codex"], {
+      encoding: "utf-8",
+      timeout: 2000,
+      windowsHide: true,
+    });
+    for (const line of whereOut.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed && /\.exe$/i.test(trimmed)) {
+        pushCandidate(trimmed);
+      }
+    }
+  } catch {
+    // PATH 中未找到时忽略
   }
 
   if (candidates.length === 0) return undefined;
@@ -193,6 +612,57 @@ function createDeferred() {
   return { promise, resolve, reject };
 }
 
+/**
+ * 将 sessionId 映射为磁盘安全的事件文件名。
+ */
+export function toSafeEventFileName(sessionId) {
+  return `${String(sessionId || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
+}
+
+/**
+ * 从会话时间线的指定起始位置提取结构化回合交接摘要（输出文本、改动文件、执行命令与工具调用计数）。
+ */
+export function buildTurnSummary(session, turnStartIndex = 0) {
+  const items = Array.isArray(session?.timeline) ? session.timeline.slice(turnStartIndex) : [];
+  const assistantChunks = [];
+  const modifiedFileSet = new Set();
+  const commandsRun = [];
+  let toolCallsCount = 0;
+
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    if (item.kind === "assistant" && item.text) {
+      assistantChunks.push(item.text);
+    } else if (item.kind === "tool_call") {
+      toolCallsCount += 1;
+      if (Array.isArray(item.content)) {
+        for (const c of item.content) {
+          if (c?.type === "diff" && c.path) {
+            modifiedFileSet.add(String(c.path));
+          }
+        }
+      }
+      if (item.toolKind === "edit" || item.toolKind === "delete" || item.toolKind === "move") {
+        if (Array.isArray(item.locations)) {
+          for (const loc of item.locations) {
+            if (loc?.path) modifiedFileSet.add(String(loc.path));
+          }
+        }
+      }
+      if (item.toolKind === "execute" && item.title) {
+        commandsRun.push(String(item.title));
+      }
+    }
+  }
+
+  return {
+    assistantText: assistantChunks.join("\n\n"),
+    modifiedFiles: Array.from(modifiedFileSet),
+    commandsRun: commandsRun.slice(-10),
+    toolCallsCount,
+  };
+}
+
 export class CodexAcpBridge {
   /**
    * @param {object} options
@@ -231,10 +701,85 @@ export class CodexAcpBridge {
 
     this.permissionSeq = 0;
     this.itemSeq = 0;
+    this.turnSeq = 0;
+    this.eventWriteSeq = 0;
     this.loadedIndex = false;
     this.cachedConfigOptions = [];
     this.cachedModes = null;
     this.optionsRefreshedThisRun = false;
+    this.codexHome = options.codexHome || null;
+    this.readRateLimitsFn = options.readRateLimits || null;
+    this.codexBinaryPath = null;
+    this.codexBinaryVersion = null;
+    this.authStatus = null;
+    this.lastAuthFingerprint = null;
+    this.connectedAuthFingerprint = null;
+    this.authStale = false;
+    this.rateLimits = null;
+    this.rateLimitsFetchedAt = 0;
+    this.rateLimitsPromise = null;
+    this.rateLimitsLoading = false;
+    this.rateLimitsTtlMs = options.rateLimitsTtlMs ?? 45_000;
+    this.reconnectPromise = null;
+    this._eventWriteTails = new Map();
+  }
+
+  /**
+   * 获取指定会话的异步回合事件文件完整路径。
+   */
+  getTurnEventFilePath(sessionId) {
+    if (!this.dataDir || !sessionId) return null;
+    return path.join(this.dataDir, "events", toSafeEventFileName(sessionId));
+  }
+
+  /**
+   * 将会话最新状态与结构化摘要原子写入事件文件，供外部零 Token 监听进程唤醒主 Agent。
+   */
+  async _writeTurnEvent(session, status, extra = {}) {
+    if (!this.dataDir || !session?.sessionId) return;
+    const eventsDir = path.join(this.dataDir, "events");
+    const targetPath = path.join(eventsDir, toSafeEventFileName(session.sessionId));
+    session.eventSeq = (session.eventSeq || 0) + 1;
+    const isTerminal = status === "completed" || status === "error" || status === "disconnected";
+    const payload = {
+      sessionId: session.sessionId,
+      turnId: extra.turnId ?? session.activeTurn?.turnId ?? session.lastTurnId ?? null,
+      eventSeq: session.eventSeq,
+      title: session.title,
+      cwd: session.cwd,
+      worktree: session.worktree ? structuredClone(session.worktree) : null,
+      status,
+      stopReason: extra.stopReason ?? session.lastStopReason ?? null,
+      error: extra.error ?? session.lastError ?? null,
+      startedAt: session.activeTurn?.startedAt ?? extra.startedAt ?? null,
+      finishedAt: isTerminal ? Date.now() : null,
+      updatedAt: Date.now(),
+      pendingPermissions: structuredClone(session.pendingPermissions || []),
+      summary: extra.summary !== undefined ? extra.summary : session.lastTurnSummary ?? null,
+    };
+
+    const runWrite = async () => {
+      try {
+        await fsp.mkdir(eventsDir, { recursive: true });
+        const tmpPath = `${targetPath}.${process.pid}.${++this.eventWriteSeq}.tmp`;
+        const serialized = JSON.stringify(payload, null, 2);
+        await fsp.writeFile(tmpPath, serialized, "utf-8");
+        try {
+          await fsp.rename(tmpPath, targetPath);
+        } catch {
+          // Windows 下如遇目标文件正被读取导致 rename 冲突，回退直接覆盖写入并清理临时文件
+          await fsp.writeFile(targetPath, serialized, "utf-8");
+          await fsp.unlink(tmpPath).catch(() => {});
+        }
+      } catch {
+        // 事件文件写入失败不阻塞主会话执行
+      }
+    };
+
+    const prev = this._eventWriteTails.get(session.sessionId) || Promise.resolve();
+    const next = prev.then(runWrite, runWrite);
+    this._eventWriteTails.set(session.sessionId, next);
+    await next;
   }
 
   /**
@@ -357,6 +902,9 @@ export class CodexAcpBridge {
           currentModeId: session.modes?.currentModeId ?? null,
           currentModelId: session.models?.currentModelId ?? null,
           lastPromptPreview: session.lastPromptPreview ?? "",
+          worktree: session.worktree ? structuredClone(session.worktree) : null,
+          lastTurnId: session.lastTurnId ?? null,
+          lastTurnSummary: session.lastTurnSummary ? structuredClone(session.lastTurnSummary) : null,
         });
       }
       const payload = {
@@ -373,6 +921,193 @@ export class CodexAcpBridge {
     } catch {
       // 持久化失败不影响内存会话运行
     }
+  }
+
+  /**
+   * 检查当前是否存在正在运行或等待审批的会话，避免自动重连打断进行中的回合。
+   */
+  hasRunningTurn() {
+    for (const session of this.sessions.values()) {
+      if (session.status === "running" || session.status === "waiting_permission") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _readCurrentDiskAuthState() {
+    if (this.createStream && !this.codexHome) return null;
+    return readDiskAuthFingerprint(this.codexHome || resolveCodexHomeDir());
+  }
+
+  _hasDiskAuthChanged() {
+    if (!this.connectedAuthFingerprint) return false;
+    const disk = this._readCurrentDiskAuthState();
+    return Boolean(disk?.fingerprint && disk.fingerprint !== this.connectedAuthFingerprint);
+  }
+
+  _invalidateOptionsCache() {
+    this.optionsRefreshedThisRun = false;
+    this.cachedConfigOptions = [];
+    this.cachedModes = null;
+  }
+
+  _invalidateRateLimitsCache() {
+    this.rateLimits = null;
+    this.rateLimitsFetchedAt = 0;
+  }
+
+  _applyAuthStatus(rawStatus) {
+    const normalized = normalizeAuthStatus(rawStatus);
+    if (!normalized) return null;
+    if (this.lastAuthFingerprint !== null && normalized.fingerprint !== this.lastAuthFingerprint) {
+      this._invalidateOptionsCache();
+      this._invalidateRateLimitsCache();
+    }
+    this.lastAuthFingerprint = normalized.fingerprint;
+    this.authStatus = normalized;
+    return normalized;
+  }
+
+  /**
+   * 获取当前 Codex 运行时元信息（账号、切号滞后标记、codex 二进制版本、额度摘要）。
+   */
+  getRuntimeMeta() {
+    this.authStale = this._hasDiskAuthChanged();
+    return {
+      authStatus: this.authStatus ? structuredClone(this.authStatus) : null,
+      authStale: this.authStale,
+      codexBinaryVersion: this.codexBinaryVersion,
+      codexBinaryPath: this.codexBinaryPath,
+      rateLimits: this.rateLimits ? structuredClone(this.rateLimits) : null,
+      rateLimitsLoading: Boolean(this.rateLimitsLoading),
+    };
+  }
+
+  /**
+   * 查询并缓存当前账号额度信息（支持并发去重与 TTL 缓存，异常时静默降级）。
+   */
+  async getRateLimits({ forceRefresh = false } = {}) {
+    const age = Date.now() - this.rateLimitsFetchedAt;
+    if (!forceRefresh && this.rateLimits && age < this.rateLimitsTtlMs) {
+      return structuredClone(this.rateLimits);
+    }
+    if (this.rateLimitsPromise) {
+      return this.rateLimitsPromise;
+    }
+
+    this.rateLimitsLoading = true;
+    this.rateLimitsPromise = (async () => {
+      let raw = null;
+      try {
+        if (this.readRateLimitsFn) {
+          raw = await this.readRateLimitsFn();
+        } else if (this.createStream) {
+          const conn = await this.ensureConnected();
+          raw = await conn.agent.request("account/rateLimits/read", {}).catch(() => null);
+        } else {
+          const exePath = this.codexBinaryPath || resolveCodexBinaryPath();
+          if (exePath) {
+            this.codexBinaryPath = exePath;
+          }
+          raw = await readCodexRateLimitsViaBinary(exePath);
+        }
+      } catch {
+        raw = null;
+      }
+
+      const normalized = normalizeRateLimits(raw);
+      if (normalized) {
+        this.rateLimits = normalized;
+        this.rateLimitsFetchedAt = Date.now();
+      }
+      return this.rateLimits ? structuredClone(this.rateLimits) : null;
+    })().finally(() => {
+      this.rateLimitsLoading = false;
+      this.rateLimitsPromise = null;
+    });
+
+    return this.rateLimitsPromise;
+  }
+
+  /**
+   * 在后台非阻塞预热或刷新额度缓存（不阻塞面板首屏与高频轮询）。
+   */
+  refreshRateLimitsInBackground({ forceRefresh = false } = {}) {
+    const expired = !this.rateLimits || Date.now() - this.rateLimitsFetchedAt >= this.rateLimitsTtlMs;
+    if (!forceRefresh && !expired) return;
+    if (this.rateLimitsPromise) return;
+    void this.getRateLimits({ forceRefresh }).catch(() => {});
+  }
+
+  /**
+   * 查询当前连接中的 Codex 登录账号状态；若发现账号切换会自动失效模型缓存。
+   */
+  async getAuthStatus({ refresh = false } = {}) {
+    if (!refresh && this.authStatus && !this._hasDiskAuthChanged()) {
+      return structuredClone(this.authStatus);
+    }
+    try {
+      const conn = await this.ensureConnected();
+      const raw = await conn.agent.request("authentication/status", {});
+      const normalized = this._applyAuthStatus(raw);
+      return normalized ? structuredClone(normalized) : null;
+    } catch {
+      return this.authStatus ? structuredClone(this.authStatus) : null;
+    }
+  }
+
+  /**
+   * 当检测到外部（如 Codex Desktop / CLI）切换了账号且无运行中回合时，自动平滑重启连接以加载新凭据与模型列表。
+   */
+  async _ensureFreshConnectionForAuthChange() {
+    if (this.createStream) return false;
+    if (!this.connection || this.connection.signal.aborted) return false;
+    if (!this._hasDiskAuthChanged()) {
+      this.authStale = false;
+      return false;
+    }
+    if (this.hasRunningTurn()) {
+      this.authStale = true;
+      return false;
+    }
+    await this.reconnect({ refreshOptions: false });
+    return true;
+  }
+
+  /**
+   * 主动重启 codex-acp 子进程并刷新账号状态与可用模型选项。
+   */
+  async reconnect({ cwd, refreshOptions = true } = {}) {
+    if (this.reconnectPromise) {
+      return this.reconnectPromise;
+    }
+    this.reconnectPromise = (async () => {
+      await this.close();
+      this._invalidateOptionsCache();
+      this._invalidateRateLimitsCache();
+      this.authStatus = null;
+      this.authStale = false;
+      await this.ensureConnected();
+      await this.getAuthStatus({ refresh: true });
+      if (refreshOptions) {
+        await this.getSessionOptions({
+          cwd: cwd || this.defaultCwd,
+          forceRefresh: true,
+        });
+      }
+      if (refreshOptions) {
+        await this.getRateLimits({ forceRefresh: true });
+      }
+      return {
+        connected: Boolean(this.connection && !this.connection.signal.aborted),
+        ...this.getRuntimeMeta(),
+        configOptions: structuredClone(this.cachedConfigOptions),
+      };
+    })().finally(() => {
+      this.reconnectPromise = null;
+    });
+    return this.reconnectPromise;
   }
 
   /**
@@ -403,6 +1138,10 @@ export class CodexAcpBridge {
     } else {
       const launch = resolveCodexAcpLaunch();
       const codexPath = resolveCodexBinaryPath();
+      this.codexBinaryPath = codexPath || null;
+      this.codexBinaryVersion = codexPath ? formatCodexVersion(readCodexBinaryVersion(codexPath)) : null;
+      this.connectedAuthFingerprint = this._readCurrentDiskAuthState()?.fingerprint ?? null;
+      this.authStale = false;
       const child = spawn(launch.command, launch.args, {
         stdio: ["pipe", "pipe", "pipe"],
         env: {
@@ -447,6 +1186,15 @@ export class CodexAcpBridge {
       this._handleSessionUpdate(ctx.params);
     });
 
+    // 监听 codex-acp 推送的账号状态变化（如外部登录/登出/切换账号）
+    try {
+      app.onNotification("_auth/status_update", undefined, (ctx) => {
+        this._applyAuthStatus(ctx.params?.authStatus ?? null);
+      });
+    } catch {
+      // 兼容不支持扩展通知注册的场景
+    }
+
     // 处理权限请求：挂起 ACP 请求并交给侧边栏或模型确认
     app.onRequest(CLIENT_METHODS.session_request_permission, async (ctx) => {
       return this._handlePermissionRequest(ctx.params);
@@ -488,16 +1236,18 @@ export class CodexAcpBridge {
     }
     for (const session of this.sessions.values()) {
       session.live = false;
-      if (session.status === "running" || session.status === "waiting_permission") {
+      const wasActive = session.status === "running" || session.status === "waiting_permission";
+      if (wasActive) {
         session.status = "error";
         session.lastError = reason;
         session.pendingPermissions = [];
+        void this._writeTurnEvent(session, "disconnected", { error: reason });
       }
       this._emitSessionEvent(session.sessionId, { type: "disconnected", reason });
     }
   }
 
-  _createSessionRecord({ sessionId, cwd, title, createdBy, modes, models, configOptions }) {
+  _createSessionRecord({ sessionId, cwd, title, createdBy, modes, models, configOptions, worktree = null }) {
     const now = Date.now();
     const record = {
       sessionId,
@@ -518,6 +1268,10 @@ export class CodexAcpBridge {
       lastStopReason: null,
       lastError: null,
       usage: null,
+      worktree: worktree ? structuredClone(worktree) : null,
+      lastTurnId: null,
+      lastTurnSummary: null,
+      eventSeq: 0,
       activeTurn: null,
     };
     this.sessions.set(sessionId, record);
@@ -763,6 +1517,9 @@ export class CodexAcpBridge {
     });
 
     this._emitSessionEvent(params.sessionId, { type: "permission", permission: entry });
+    void this._writeTurnEvent(session, "waiting_permission", {
+      summary: buildTurnSummary(session, session.activeTurn?.turnStartIndex || 0),
+    });
 
     return deferred.promise;
   }
@@ -782,6 +1539,9 @@ export class CodexAcpBridge {
       );
       if (session.pendingPermissions.length === 0 && session.status === "waiting_permission") {
         session.status = session.activeTurn ? "running" : "idle";
+        if (session.status === "running") {
+          void this._writeTurnEvent(session, "running");
+        }
       }
       session.updatedAt = Date.now();
     }
@@ -872,11 +1632,13 @@ export class CodexAcpBridge {
   }
 
   /**
-   * 查询新建会话可用的默认模型、推理强度与模式选项（每次进程启动首轮或强制刷新时向 codex-acp 实时拉取）。
+   * 查询新建会话可用的默认模型、推理强度与模式选项（每次进程启动首轮、切号或强制刷新时向 codex-acp 实时拉取）。
    */
   async getSessionOptions({ cwd, forceRefresh = false } = {}) {
     await this.loadPersistedIndex();
-    if (!forceRefresh && this.optionsRefreshedThisRun && this.cachedConfigOptions.length > 0) {
+    const reconnected = await this._ensureFreshConnectionForAuthChange();
+    const shouldRefresh = forceRefresh || reconnected;
+    if (!shouldRefresh && this.optionsRefreshedThisRun && this.cachedConfigOptions.length > 0) {
       return {
         configOptions: structuredClone(this.cachedConfigOptions),
         modes: this.cachedModes ? structuredClone(this.cachedModes) : null,
@@ -884,6 +1646,7 @@ export class CodexAcpBridge {
     }
     try {
       const conn = await this.ensureConnected();
+      await this.getAuthStatus({ refresh: shouldRefresh });
       const resolvedCwd = normalizeWorkspacePath(cwd || this.defaultCwd);
       const resp = await conn.agent.request("session/options", { cwd: resolvedCwd });
       if (Array.isArray(resp?.configOptions) && resp.configOptions.length > 0) {
@@ -906,7 +1669,19 @@ export class CodexAcpBridge {
   /**
    * 创建新的共享 Codex 会话。
    */
-  async startSession({ cwd, title, modeId, modelId, effort, createdBy = "user" } = {}) {
+  async startSession({
+    cwd,
+    title,
+    modeId,
+    modelId,
+    effort,
+    modelFromDefaults = false,
+    effortFromDefaults = false,
+    fastMode = false,
+    worktree = null,
+    createdBy = "user",
+  } = {}) {
+    await this._ensureFreshConnectionForAuthChange();
     const conn = await this.ensureConnected();
     const resolvedCwd = normalizeWorkspacePath(cwd || this.defaultCwd);
     const resp = await conn.agent.request(AGENT_METHODS.session_new, {
@@ -916,6 +1691,7 @@ export class CodexAcpBridge {
 
     if (Array.isArray(resp.configOptions) && resp.configOptions.length > 0) {
       this.cachedConfigOptions = structuredClone(resp.configOptions);
+      this.optionsRefreshedThisRun = true;
     }
     if (resp.modes) {
       this.cachedModes = structuredClone(resp.modes);
@@ -930,6 +1706,7 @@ export class CodexAcpBridge {
       modes: resp.modes,
       models: resp.models,
       configOptions: resp.configOptions,
+      worktree,
     });
     this._syncModeModelFromConfigOptions(record);
 
@@ -937,14 +1714,57 @@ export class CodexAcpBridge {
       await this.setConfig({ sessionId: record.sessionId, modeId });
     }
     if (modelId) {
-      await this.setConfig({ sessionId: record.sessionId, configId: "model", value: modelId });
+      const availableModels = extractConfigOptionValues(record.configOptions, "model");
+      const canFallbackModel = modelFromDefaults && availableModels.length > 0;
+      const modelSupported = availableModels.length === 0 || availableModels.includes(modelId);
+
+      if (!modelSupported && modelFromDefaults) {
+        await this._clearStaleProjectDefault(resolvedCwd, "modelId");
+      } else {
+        try {
+          await this.setConfig({ sessionId: record.sessionId, configId: "model", value: modelId });
+        } catch (err) {
+          if (!canFallbackModel && !modelFromDefaults) {
+            throw err;
+          }
+          await this._clearStaleProjectDefault(resolvedCwd, "modelId");
+        }
+      }
     }
     if (effort) {
-      await this.setConfig({
-        sessionId: record.sessionId,
-        configId: "reasoning_effort",
-        value: effort,
-      });
+      const availableEfforts = extractConfigOptionValues(record.configOptions, "reasoning_effort");
+      const effortSupported = availableEfforts.length === 0 || availableEfforts.includes(effort);
+      if (!effortSupported && effortFromDefaults) {
+        await this._clearStaleProjectDefault(resolvedCwd, "effort");
+      } else {
+        try {
+          await this.setConfig({
+            sessionId: record.sessionId,
+            configId: "reasoning_effort",
+            value: effort,
+          });
+        } catch (err) {
+          if (!effortFromDefaults) {
+            throw err;
+          }
+          await this._clearStaleProjectDefault(resolvedCwd, "effort");
+        }
+      }
+    }
+
+    // 即使全局 Codex 配置开启了 service_tier=priority，插件新建会话仍默认关闭 Fast mode
+    if (fastMode !== true && Array.isArray(record.configOptions)) {
+      const fastOpt = record.configOptions.find(
+        (opt) => opt.id === "fast-mode" || opt.category === "speed",
+      );
+      if (fastOpt && (fastOpt.currentValue === "on" || fastOpt.currentValue === true)) {
+        const offValue = fastOpt.type === "boolean" ? false : "off";
+        await this.setConfig({
+          sessionId: record.sessionId,
+          configId: fastOpt.id,
+          value: offValue,
+        });
+      }
     }
 
     await this.savePersistedIndex();
@@ -998,6 +1818,8 @@ export class CodexAcpBridge {
         currentModelId: item.currentModelId ?? null,
         pendingPermissionCount: 0,
         lastPromptPreview: item.lastPromptPreview || "",
+        worktree: item.worktree ? structuredClone(item.worktree) : null,
+        lastTurnId: item.lastTurnId ?? null,
       });
     }
     for (const [id, s] of this.sessions.entries()) {
@@ -1014,6 +1836,8 @@ export class CodexAcpBridge {
         currentModelId: s.models?.currentModelId ?? null,
         pendingPermissionCount: s.pendingPermissions.length,
         lastPromptPreview: s.lastPromptPreview,
+        worktree: s.worktree ? structuredClone(s.worktree) : null,
+        lastTurnId: s.lastTurnId ?? null,
       });
     }
 
@@ -1024,6 +1848,36 @@ export class CodexAcpBridge {
       sessions,
       projectPrefs: structuredClone(this.projectPrefs),
     };
+  }
+
+  /**
+   * 读取指定工作区记忆的默认配置（Windows 下盘符与大小写无关匹配）。
+   */
+  getProjectDefaults(cwd) {
+    const map = this.projectPrefs?.projectDefaults || {};
+    const target = normalizeWorkspacePath(cwd || this.defaultCwd).toLowerCase();
+    const matchedKey = Object.keys(map).find(
+      (k) => normalizeWorkspacePath(k).toLowerCase() === target,
+    );
+    return matchedKey ? { ...(map[matchedKey] || {}) } : {};
+  }
+
+  /**
+   * 清理项目中因切号等原因失效的默认配置字段。
+   */
+  async _clearStaleProjectDefault(cwd, field) {
+    const target = cwd ? normalizeWorkspacePath(cwd).toLowerCase() : "";
+    const map = this.projectPrefs?.projectDefaults || {};
+    const matchedKey = Object.keys(map).find(
+      (k) => normalizeWorkspacePath(k).toLowerCase() === target,
+    );
+    const entry = matchedKey ? map[matchedKey] : null;
+    if (!entry || !(field in entry)) return;
+    delete entry[field];
+    if (Object.keys(entry).length === 0) {
+      delete map[matchedKey];
+    }
+    await this.saveProjectPrefs();
   }
 
   /**
@@ -1105,6 +1959,9 @@ export class CodexAcpBridge {
         lastStopReason: null,
         lastError: null,
         usage: null,
+        worktree: persisted.worktree ? structuredClone(persisted.worktree) : null,
+        lastTurnId: persisted.lastTurnId ?? null,
+        lastTurnSummary: persisted.lastTurnSummary ? structuredClone(persisted.lastTurnSummary) : null,
       };
     }
 
@@ -1131,6 +1988,9 @@ export class CodexAcpBridge {
       lastStopReason: session.lastStopReason,
       lastError: session.lastError,
       usage: session.usage ? structuredClone(session.usage) : null,
+      worktree: session.worktree ? structuredClone(session.worktree) : null,
+      lastTurnId: session.lastTurnId ?? null,
+      lastTurnSummary: session.lastTurnSummary ? structuredClone(session.lastTurnSummary) : null,
     };
   }
 
@@ -1151,20 +2011,27 @@ export class CodexAcpBridge {
     }
 
     this._finalizeStreaming(session);
+    const turnId = `turn_${Date.now()}_${++this.turnSeq}`;
+    const startedAt = Date.now();
     session.lastError = null;
     session.lastStopReason = null;
+    session.lastTurnId = turnId;
+    session.lastTurnSummary = null;
     session.status = "running";
-    session.updatedAt = Date.now();
+    session.updatedAt = startedAt;
     session.lastPromptPreview = String(prompt).trim().slice(0, 120);
     session.timeline.push({
       id: `item_${++this.itemSeq}`,
       kind: "user",
       author,
       text: String(prompt),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
+      createdAt: startedAt,
+      updatedAt: startedAt,
     });
     const turnStartIndex = session.timeline.length;
+
+    // 先落盘 running 状态再发 ACP 请求，保证事件顺序严格不反转
+    await this._writeTurnEvent(session, "running", { turnId, startedAt, summary: null });
 
     const turnPromise = conn.agent
       .request(AGENT_METHODS.session_prompt, {
@@ -1173,27 +2040,46 @@ export class CodexAcpBridge {
       })
       .then((resp) => {
         this._finalizeStreaming(session);
+        const summary = buildTurnSummary(session, turnStartIndex);
+        session.lastTurnSummary = summary;
         session.lastStopReason = resp?.stopReason ?? "end_turn";
         session.status = session.pendingPermissions.length > 0 ? "waiting_permission" : "idle";
         session.updatedAt = Date.now();
         session.activeTurn = null;
         this._emitSessionEvent(session.sessionId, { type: "turn_done", response: resp });
+        void this._writeTurnEvent(
+          session,
+          session.status === "waiting_permission" ? "waiting_permission" : "completed",
+          { turnId, startedAt, stopReason: session.lastStopReason, summary },
+        );
         this.savePersistedIndex();
+        // 回合结束后后台静默刷新最新额度
+        this.rateLimitsFetchedAt = 0;
+        this.refreshRateLimitsInBackground({ forceRefresh: true });
         return resp;
       })
       .catch((err) => {
         this._finalizeStreaming(session);
+        const summary = buildTurnSummary(session, turnStartIndex);
+        session.lastTurnSummary = summary;
         session.lastError = err?.message || String(err);
         session.status = "error";
         session.updatedAt = Date.now();
         session.activeTurn = null;
         this._emitSessionEvent(session.sessionId, { type: "turn_error", error: err });
+        void this._writeTurnEvent(session, "error", {
+          turnId,
+          startedAt,
+          error: session.lastError,
+          summary,
+        });
         this.savePersistedIndex();
         throw err;
       });
 
     session.activeTurn = {
-      startedAt: Date.now(),
+      turnId,
+      startedAt,
       turnStartIndex,
       promise: turnPromise,
     };
@@ -1204,26 +2090,29 @@ export class CodexAcpBridge {
       await this.savePersistedIndex();
       return {
         sessionId: session.sessionId,
+        turnId,
         status: session.status,
         started: true,
+        eventFile: this.getTurnEventFilePath(session.sessionId),
+        worktree: session.worktree ? structuredClone(session.worktree) : null,
       };
     }
 
     // 等待模式：在“回合结束 / 权限审批到达 / 超时”之间竞态返回
     const outcome = await this._awaitTurnOrInterrupt(session, turnPromise, timeoutMs);
     const snapshot = await this.getSessionSnapshot(session.sessionId);
+    const turnSummary = buildTurnSummary(session, turnStartIndex);
     const turnItems = session.timeline.slice(turnStartIndex);
-    const assistantText = turnItems
-      .filter((i) => i.kind === "assistant")
-      .map((i) => i.text)
-      .join("\n\n");
 
     return {
       sessionId: session.sessionId,
+      turnId,
       outcome: outcome.kind,
       status: snapshot.status,
       stopReason: snapshot.lastStopReason,
-      assistantText,
+      assistantText: turnSummary.assistantText,
+      turnSummary,
+      worktree: snapshot.worktree || null,
       pendingPermissions: snapshot.pendingPermissions,
       recentItems: turnItems.slice(-20),
     };
@@ -1421,6 +2310,9 @@ export class CodexAcpBridge {
       waiter.resolve({ outcome: { outcome: "cancelled" } });
     }
     this.permissionWaiters.clear();
+    for (const session of this.sessions.values()) {
+      session.live = false;
+    }
     if (this.connection) {
       this.connection.close();
       this.connection = null;

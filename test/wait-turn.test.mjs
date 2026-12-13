@@ -1,0 +1,200 @@
+// scripts/wait-turn.mjs 单元测试：验证单会话事件唤醒、权限中断唤醒、turnId 过滤以及多会话 Fan-in (any/all) 行为。
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { toSafeEventFileName } from "../server/acp-client.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const WAIT_SCRIPT = path.resolve(__dirname, "..", "scripts", "wait-turn.mjs");
+
+async function writeEvent(dataDir, sessionId, payload) {
+  const eventsDir = path.join(dataDir, "events");
+  await fs.mkdir(eventsDir, { recursive: true });
+  const filePath = path.join(eventsDir, toSafeEventFileName(sessionId));
+  await fs.writeFile(filePath, JSON.stringify({ sessionId, ...payload }, null, 2), "utf-8");
+}
+
+function runWaitScript(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [WAIT_SCRIPT, ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => {
+      stdout += d.toString("utf-8");
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d.toString("utf-8");
+    });
+    child.on("error", reject);
+    child.on("exit", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+test("wait-turn.mjs 监听到 completed 后立即唤醒并输出结构化摘要", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-wait-single-"));
+  try {
+    await writeEvent(dataDir, "sess_w1", {
+      turnId: "turn_2",
+      title: "审查模块",
+      status: "running",
+    });
+
+    const waitPromise = runWaitScript([
+      "--data-dir",
+      dataDir,
+      "--session",
+      "sess_w1",
+      "--turn",
+      "turn_2",
+      "--timeout",
+      "10",
+    ]);
+
+    setTimeout(() => {
+      void writeEvent(dataDir, "sess_w1", {
+        turnId: "turn_2",
+        title: "审查模块",
+        status: "completed",
+        summary: {
+          assistantText: "发现 1 个边界空指针风险",
+          modifiedFiles: ["src/index.js"],
+          commandsRun: ["npm test"],
+          toolCallsCount: 2,
+        },
+      });
+    }, 120);
+
+    const res = await waitPromise;
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /状态: completed/);
+    assert.match(res.stdout, /src\/index\.js/);
+    assert.match(res.stdout, /发现 1 个边界空指针风险/);
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("wait-turn.mjs 遇到旧回合残留的 completed 时会过滤并等待新回合完成", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-wait-turn-"));
+  try {
+    // 写入旧回合 turn_1 的完成状态
+    await writeEvent(dataDir, "sess_turn", {
+      turnId: "turn_1",
+      title: "多回合会话",
+      status: "completed",
+      summary: { assistantText: "旧回合结果" },
+    });
+
+    const waitPromise = runWaitScript([
+      "--data-dir",
+      dataDir,
+      "--session",
+      "sess_turn",
+      "--turn",
+      "turn_2",
+      "--timeout",
+      "10",
+    ]);
+
+    setTimeout(() => {
+      void writeEvent(dataDir, "sess_turn", {
+        turnId: "turn_2",
+        title: "多回合会话",
+        status: "waiting_permission",
+        pendingPermissions: [
+          {
+            permissionId: "perm_9",
+            toolCall: { title: "rm -rf dist", kind: "execute" },
+            options: [{ optionId: "allow_once", name: "允许一次" }],
+          },
+        ],
+      });
+    }, 120);
+
+    const res = await waitPromise;
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /回合: turn_2/);
+    assert.match(res.stdout, /状态: waiting_permission/);
+    assert.match(res.stdout, /perm_9/);
+    assert.doesNotMatch(res.stdout, /旧回合结果/);
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("wait-turn.mjs 支持多会话 Fan-in (--mode any 与 --mode all)", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-wait-multi-"));
+  try {
+    await writeEvent(dataDir, "s_a", { turnId: "t1", title: "A", status: "running" });
+    await writeEvent(dataDir, "s_b", { turnId: "t1", title: "B", status: "running" });
+
+    // 先验证 mode=all：仅 A 完成时继续等待，B 也完成后才汇总退出
+    const allPromise = runWaitScript([
+      "--data-dir",
+      dataDir,
+      "--session",
+      "s_a",
+      "--session",
+      "s_b",
+      "--mode",
+      "all",
+      "--timeout",
+      "10",
+    ]);
+
+    setTimeout(() => {
+      void writeEvent(dataDir, "s_a", {
+        turnId: "t1",
+        title: "A",
+        status: "completed",
+        summary: { assistantText: "A 完成" },
+      });
+    }, 80);
+
+    setTimeout(() => {
+      void writeEvent(dataDir, "s_b", {
+        turnId: "t1",
+        title: "B",
+        status: "completed",
+        summary: { assistantText: "B 完成" },
+      });
+    }, 240);
+
+    const allRes = await allPromise;
+    assert.equal(allRes.code, 0);
+    assert.match(allRes.stdout, /A 完成/);
+    assert.match(allRes.stdout, /B 完成/);
+
+    // 再验证 mode=any：C 完成即刻返回
+    await writeEvent(dataDir, "s_c", {
+      turnId: "t1",
+      title: "C",
+      status: "completed",
+      summary: { assistantText: "C 秒回" },
+    });
+    await writeEvent(dataDir, "s_d", { turnId: "t1", title: "D", status: "running" });
+
+    const anyRes = await runWaitScript([
+      "--data-dir",
+      dataDir,
+      "--session",
+      "s_c,s_d",
+      "--mode",
+      "any",
+      "--timeout",
+      "10",
+    ]);
+    assert.equal(anyRes.code, 0);
+    assert.match(anyRes.stdout, /C 秒回/);
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

@@ -230,6 +230,161 @@
         padding: 2px 8px 14px;
       }
 
+      .side-footer {
+        flex-shrink: 0;
+        border-top: 1px solid var(--border-2);
+        padding: 7px 10px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        background: var(--bg-side);
+      }
+      .account-pill {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+        font-size: 11.5px;
+        color: var(--fg-2);
+      }
+      .account-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--ok);
+        flex-shrink: 0;
+      }
+      .account-dot.warn {
+        background: var(--warn);
+      }
+      .account-dot.off {
+        background: var(--fg-3);
+      }
+      .account-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .side-footer.stale .account-label {
+        color: var(--warn);
+      }
+
+      .side-quota {
+        flex-shrink: 0;
+        border-top: 1px solid var(--border-2);
+        padding: 8px 10px 7px;
+        background: var(--bg-side);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .quota-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--fg-3);
+      }
+      .quota-head-left {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+      }
+      .quota-plan-badge {
+        font-size: 10px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-1);
+        color: var(--fg-2);
+        text-transform: capitalize;
+      }
+      .quota-rows {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .quota-row {
+        display: grid;
+        grid-template-columns: 26px 1fr auto;
+        align-items: center;
+        gap: 7px;
+        font-size: 11px;
+      }
+      .quota-label {
+        color: var(--fg-2);
+        font-weight: 500;
+        white-space: nowrap;
+      }
+      .quota-bar {
+        height: 4px;
+        border-radius: 999px;
+        background: var(--border-1);
+        overflow: hidden;
+      }
+      .quota-bar-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: var(--ok);
+        transition: width 0.25s ease;
+      }
+      .quota-bar-fill.warn {
+        background: var(--warn);
+      }
+      .quota-bar-fill.err {
+        background: var(--err);
+      }
+      .quota-val {
+        color: var(--fg-2);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .quota-reset {
+        color: var(--fg-3);
+        font-size: 10px;
+        margin-left: 3px;
+      }
+      .header-quota-pill {
+        height: 24px;
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border-1);
+        background: var(--bg-surface);
+        color: var(--fg-2);
+        font-family: inherit;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        white-space: nowrap;
+        margin-right: 2px;
+        transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+      }
+      .header-quota-pill:hover {
+        background: var(--bg-hover);
+        color: var(--fg-1);
+        border-color: var(--ring);
+      }
+      .header-quota-pill.warn {
+        color: var(--warn);
+        border-color: rgba(251, 191, 36, 0.35);
+      }
+      .header-quota-pill.err {
+        color: var(--err);
+        border-color: rgba(248, 113, 113, 0.4);
+      }
+      @media (max-width: 480px) {
+        .header-quota-pill {
+          display: none !important;
+        }
+      }
+
       .side-section-head {
         display: flex;
         align-items: center;
@@ -551,6 +706,10 @@
       .icon-btn.active {
         background: var(--bg-active);
         color: var(--fg-1);
+      }
+      .icon-btn.auto-on {
+        background: var(--ok-soft);
+        color: var(--ok);
       }
       .icon-btn:disabled {
         opacity: 0.35;
@@ -1261,6 +1420,37 @@
         </button>
 
         <div id="sidebarList" class="side-scroll"></div>
+
+        <div id="sideQuota" class="side-quota" style="display:none">
+          <div class="quota-head">
+            <div class="quota-head-left">
+              <span>剩余额度</span>
+              <span id="quotaPlanBadge" class="quota-plan-badge" style="display:none"></span>
+            </div>
+            <button id="quotaRefreshBtn" class="icon-btn" type="button" style="width:20px;height:20px" title="刷新 Codex 额度">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+              </svg>
+            </button>
+          </div>
+          <div id="quotaRows" class="quota-rows"></div>
+        </div>
+
+        <div id="sideFooter" class="side-footer">
+          <div id="accountStatusPill" class="account-pill" title="Codex 账号状态">
+            <span id="accountStatusDot" class="account-dot off"></span>
+            <span id="accountStatusLabel" class="account-label">未连接</span>
+          </div>
+          <button id="reconnectBtn" class="icon-btn" type="button" title="重连 Codex 并刷新账号与模型列表">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 2v6h-6"></path>
+              <path d="M3 12a9 9 0 0 1 15-6.7L21 8"></path>
+              <path d="M3 22v-6h6"></path>
+              <path d="M21 12a9 9 0 0 1-15 6.7L3 16"></path>
+            </svg>
+          </button>
+        </div>
       </aside>
 
       <!-- 右侧对话主区 -->
@@ -1276,10 +1466,17 @@
             <div class="header-title">
               <span id="headerTitleText" class="header-title-text">新聊天</span>
               <span id="headerProjectBadge" class="header-project-badge" style="display:none"></span>
+              <span id="headerWorktreeBadge" class="header-project-badge" style="display:none;color:var(--purple);border-color:rgba(196,181,253,0.28)"></span>
             </div>
           </div>
 
           <div class="main-header-right">
+            <button id="headerQuotaPill" class="header-quota-pill" type="button" style="display:none" title="Codex 剩余额度（点击刷新）"></button>
+            <button id="autoHandoffBtn" class="icon-btn" type="button" title="自动回传：Codex 完成后自动将结果交棒回当前 Antigravity 对话">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+            </button>
             <button id="attachCtxBtn" class="icon-btn" type="button" title="将 Codex 结果附加为下次对话上下文">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>

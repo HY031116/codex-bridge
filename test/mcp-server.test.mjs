@@ -17,52 +17,83 @@ import { CodexAcpBridge } from "../server/acp-client.mjs";
 import { APP_URI, createCodexBridgeServer } from "../server/index.mjs";
 
 function createMockStreamFactory() {
-  const clientToAgent = new TransformStream();
-  const agentToClient = new TransformStream();
+  return () => {
+    const clientToAgent = new TransformStream();
+    const agentToClient = new TransformStream();
 
-  const mockAgent = createAcpAgent({ name: "mock-codex" });
-  mockAgent.onRequest(AGENT_METHODS.initialize, async () => ({
-    protocolVersion: PROTOCOL_VERSION,
-    agentInfo: { name: "mock-codex", version: "1.0.0" },
-    agentCapabilities: {},
-  }));
-  mockAgent.onRequest(AGENT_METHODS.session_new, async () => ({
-    sessionId: "sess_mcp_1",
-    modes: {
-      currentModeId: "workspace-write",
-      availableModes: [{ id: "workspace-write", name: "Workspace Write" }],
-    },
-    models: {
-      currentModelId: "gpt-5.3-codex",
-      availableModels: [{ modelId: "gpt-5.3-codex", name: "GPT-5.3 Codex" }],
-    },
-    configOptions: [],
-  }));
-  mockAgent.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
-    const promptText = ctx.params.prompt.map((b) => b.text).join("");
-    await ctx.client.notify(CLIENT_METHODS.session_update, {
-      sessionId: ctx.params.sessionId,
-      update: {
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: `Codex 回复：${promptText}` },
+    const mockAgent = createAcpAgent({ name: "mock-codex" });
+    mockAgent.onRequest(AGENT_METHODS.initialize, async () => ({
+      protocolVersion: PROTOCOL_VERSION,
+      agentInfo: { name: "mock-codex", version: "1.0.0" },
+      agentCapabilities: {},
+    }));
+    mockAgent.onRequest("authentication/status", undefined, async () => ({
+      type: "chat-gpt",
+      email: "mock@example.com",
+    }));
+    mockAgent.onRequest("account/rateLimits/read", undefined, async () => ({
+      ordinaryUsageAllowed: true,
+      rateLimits: {
+        limitId: "codex",
+        planType: "plus",
+        primary: { usedPercent: 8, windowDurationMins: 300, resetsAt: 1797178673 },
+        secondary: { usedPercent: 12, windowDurationMins: 10080, resetsAt: 1797654287 },
       },
+    }));
+    mockAgent.onRequest("session/options", undefined, async () => ({
+      modes: {
+        currentModeId: "workspace-write",
+        availableModes: [{ id: "workspace-write", name: "Workspace Write" }],
+      },
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "gpt-5.3-codex",
+          options: [{ value: "gpt-5.3-codex", name: "GPT-5.3 Codex" }],
+        },
+      ],
+    }));
+    mockAgent.onRequest(AGENT_METHODS.session_new, async () => ({
+      sessionId: "sess_mcp_1",
+      modes: {
+        currentModeId: "workspace-write",
+        availableModes: [{ id: "workspace-write", name: "Workspace Write" }],
+      },
+      models: {
+        currentModelId: "gpt-5.3-codex",
+        availableModels: [{ modelId: "gpt-5.3-codex", name: "GPT-5.3 Codex" }],
+      },
+      configOptions: [],
+    }));
+    mockAgent.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
+      const promptText = ctx.params.prompt.map((b) => b.text).join("");
+      await ctx.client.notify(CLIENT_METHODS.session_update, {
+        sessionId: ctx.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `Codex 回复：${promptText}` },
+        },
+      });
+      return { stopReason: "end_turn" };
     });
-    return { stopReason: "end_turn" };
-  });
-  mockAgent.onRequest(AGENT_METHODS.session_close, async () => ({}));
+    mockAgent.onRequest(AGENT_METHODS.session_close, async () => ({}));
 
-  const conn = mockAgent.connect({
-    readable: clientToAgent.readable,
-    writable: agentToClient.writable,
-  });
+    const conn = mockAgent.connect({
+      readable: clientToAgent.readable,
+      writable: agentToClient.writable,
+    });
 
-  return () => ({
-    stream: {
-      readable: agentToClient.readable,
-      writable: clientToAgent.writable,
-    },
-    dispose: () => conn.close(),
-  });
+    return {
+      stream: {
+        readable: agentToClient.readable,
+        writable: clientToAgent.writable,
+      },
+      dispose: () => conn.close(),
+    };
+  };
 }
 
 test("MCP Server 暴露侧边栏 UI 资源、入口元信息及完整会话工具", async () => {
@@ -101,10 +132,37 @@ test("MCP Server 暴露侧边栏 UI 资源、入口元信息及完整会话工�
     const openRes = await client.callTool({ name: "codex_open_panel", arguments: {} });
     assert.equal(openRes.structuredContent.sessions.length, 0);
 
-    // 模型发送任务（自动建会话）
+    // 确认新增了 codex_worktree 工具
+    assert.ok(tools.tools.some((t) => t.name === "codex_worktree"), "应注册 codex_worktree 工具");
+
+    // 默认不传 wait 时走异步事件驱动派发，返回 turnId 与 waitCommand
+    const asyncSendRes = await client.callTool({
+      name: "codex_send_prompt",
+      arguments: { prompt: "异步检查接口", author: "model" },
+    });
+    assert.equal(asyncSendRes.structuredContent.started, true);
+    assert.ok(asyncSendRes.structuredContent.turnId);
+    assert.match(asyncSendRes.structuredContent.waitCommand, /wait-turn\.mjs/);
+
+    // 等待异步回合完成后再测试同步 wait: true
+    for (let i = 0; i < 30; i++) {
+      const snap = await client.callTool({
+        name: "codex_get_session",
+        arguments: { sessionId: asyncSendRes.structuredContent.sessionId },
+      });
+      if (snap.structuredContent.session?.status === "idle") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    // 显式传 wait: true 时保留同步兼容返回
     const sendRes = await client.callTool({
       name: "codex_send_prompt",
-      arguments: { prompt: "检查接口设计", author: "model", wait: true },
+      arguments: {
+        sessionId: asyncSendRes.structuredContent.sessionId,
+        prompt: "检查接口设计",
+        author: "model",
+        wait: true,
+      },
     });
     assert.equal(sendRes.structuredContent.assistantText, "Codex 回复：检查接口设计");
 
@@ -155,6 +213,17 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
       const snap = await client.callTool({ name: "codex_app_snapshot", arguments: {} });
       assert.equal(snap.structuredContent.defaultCwd, expectedWs);
       assert.deepEqual(snap.structuredContent.workspaceRoots, [expectedWs]);
+
+      const reconn = await client.callTool({ name: "codex_app_reconnect", arguments: {} });
+      assert.equal(reconn.structuredContent.connected, true);
+
+      const limits = await client.callTool({
+        name: "codex_app_rate_limits",
+        arguments: { forceRefresh: true },
+      });
+      assert.equal(limits.structuredContent.rateLimits?.primary?.leftPercent, 92);
+      assert.equal(limits.structuredContent.rateLimits?.secondary?.leftPercent, 88);
+      assert.equal(limits.structuredContent.rateLimits?.planType, "plus");
     } finally {
       await bridge.close();
       await client.close();

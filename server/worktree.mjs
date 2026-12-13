@@ -1,0 +1,198 @@
+// Git Worktree 隔离管理模块：为并行多 Agent 编码任务创建独立分支与工作目录，并在验收后检视或清理。
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+
+/**
+ * 执行 Git 子命令并返回去除末尾换行的输出，失败时抛出包含 stderr 的中文异常。
+ */
+function runGit(args, cwd) {
+  try {
+    return execFileSync("git", args, {
+      cwd,
+      encoding: "utf-8",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trimEnd();
+  } catch (err) {
+    const stderr = err?.stderr ? String(err.stderr).trim() : "";
+    const stdout = err?.stdout ? String(err.stdout).trim() : "";
+    const detail = stderr || stdout || err?.message || String(err);
+    throw new Error(`Git 命令失败 (git ${args.join(" ")}): ${detail}`);
+  }
+}
+
+/**
+ * 生成短随机 Worktree 标识（YYYYMMDD-HHmmss-<4位hex>）。
+ */
+function buildWorktreeSlug() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp = [
+    now.getFullYear(),
+    pad(now.getMonth() + 1),
+    pad(now.getDate()),
+  ].join("") +
+    "-" +
+    [pad(now.getHours()), pad(now.getMinutes()), pad(now.getSeconds())].join("");
+  const rand = crypto.randomBytes(2).toString("hex");
+  return `${stamp}-${rand}`;
+}
+
+/**
+ * 清理分支名中不合法字符，确保符合 Git 分支命名规则。
+ */
+function sanitizeBranchName(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/[\s~^:?*\[\\]+/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * 为指定仓库创建隔离的 Git Worktree 目录与新分支。
+ */
+export async function createIsolatedWorktree({ repoDir, dataDir, title, branch } = {}) {
+  if (!repoDir) {
+    throw new Error("创建 Worktree 必须提供仓库目录 repoDir");
+  }
+  if (!dataDir) {
+    throw new Error("创建 Worktree 必须提供数据目录 dataDir");
+  }
+
+  let repoRoot;
+  try {
+    repoRoot = path.resolve(runGit(["rev-parse", "--show-toplevel"], repoDir));
+  } catch {
+    throw new Error("当前目录不是 Git 仓库，无法开启 Worktree 隔离");
+  }
+
+  let baseRef = "";
+  try {
+    const branchRef = runGit(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot);
+    baseRef =
+      branchRef && branchRef !== "HEAD"
+        ? branchRef
+        : runGit(["rev-parse", "--short", "HEAD"], repoRoot);
+  } catch {
+    throw new Error("当前 Git 仓库尚未有任何提交（HEAD 无效），无法创建 Worktree");
+  }
+
+  const slug = buildWorktreeSlug();
+  const safeCustom = sanitizeBranchName(branch);
+  const targetBranch = safeCustom || `codex/${slug}`;
+  const worktreesRoot = path.join(path.resolve(dataDir), "worktrees");
+  await fsp.mkdir(worktreesRoot, { recursive: true });
+
+  const worktreePath = path.join(worktreesRoot, slug);
+  runGit(["worktree", "add", "-b", targetBranch, worktreePath, "HEAD"], repoRoot);
+
+  return {
+    repoRoot,
+    worktreePath,
+    branch: targetBranch,
+    baseRef,
+    title: title ? String(title).trim() : "",
+    createdAt: Date.now(),
+  };
+}
+
+/**
+ * 查询隔离 Worktree 的工作区改动状态、提交差异与 Diff 统计。
+ */
+export async function getWorktreeStatus({ repoRoot, worktreePath, branch, baseRef } = {}) {
+  const exists = Boolean(worktreePath && fs.existsSync(worktreePath));
+  if (!exists) {
+    return {
+      exists: false,
+      repoRoot: repoRoot || "",
+      worktreePath: worktreePath || "",
+      branch: branch || "",
+      baseRef: baseRef || "",
+      statusShort: "",
+      workingDiffStat: "",
+      stagedDiffStat: "",
+      commitsAhead: "",
+      branchDiffStat: "",
+    };
+  }
+
+  const statusShort = runGit(["status", "--short"], worktreePath);
+  const workingDiffStat = runGit(["diff", "--stat"], worktreePath);
+  const stagedDiffStat = runGit(["diff", "--cached", "--stat"], worktreePath);
+
+  let commitsAhead = "";
+  let branchDiffStat = "";
+  if (baseRef) {
+    try {
+      commitsAhead = runGit(["log", "--oneline", `${baseRef}..HEAD`], worktreePath);
+      branchDiffStat = runGit(["diff", "--stat", `${baseRef}...HEAD`], worktreePath);
+    } catch {
+      // 基线分支若已被删除或改名则跳过对比
+    }
+  }
+
+  return {
+    exists: true,
+    repoRoot: repoRoot || "",
+    worktreePath,
+    branch: branch || "",
+    baseRef: baseRef || "",
+    statusShort,
+    workingDiffStat,
+    stagedDiffStat,
+    commitsAhead,
+    branchDiffStat,
+  };
+}
+
+/**
+ * 清理隔离 Worktree 目录，并按需删除临时分支。
+ */
+export async function cleanupWorktree({
+  repoRoot,
+  worktreePath,
+  branch,
+  deleteBranch = false,
+  force = false,
+} = {}) {
+  if (!repoRoot) {
+    throw new Error("清理 Worktree 必须提供 repoRoot");
+  }
+
+  if (worktreePath && fs.existsSync(worktreePath)) {
+    const args = ["worktree", "remove"];
+    if (force) args.push("--force");
+    args.push(worktreePath);
+    runGit(args, repoRoot);
+  }
+
+  // 清理残余的 Git worktree 管理元数据
+  try {
+    runGit(["worktree", "prune"], repoRoot);
+  } catch {
+    // 忽略 prune 非致命错误
+  }
+
+  let branchDeleted = false;
+  if (deleteBranch && branch) {
+    try {
+      runGit(["branch", force ? "-D" : "-d", branch], repoRoot);
+      branchDeleted = true;
+    } catch (err) {
+      const msg = err?.message || "";
+      if (!/not found/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+
+  return {
+    removed: true,
+    worktreePath: worktreePath || "",
+    branchDeleted,
+  };
+}

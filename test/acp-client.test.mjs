@@ -292,3 +292,379 @@ test("CodexAcpBridge 支持重命名、分叉及项目目录管理持久化", as
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("CodexAcpBridge 新建会话时默认关闭 Fast mode", async () => {
+  let fastModeValue = "on";
+  const { PassThrough, Readable, Writable } = await import("node:stream");
+  const { AGENT_METHODS, PROTOCOL_VERSION, agent: createAcpAgent, ndJsonStream } = await import(
+    "@agentclientprotocol/sdk"
+  );
+
+  const c2s = new PassThrough();
+  const s2c = new PassThrough();
+  const mockAgent = createAcpAgent({ name: "mock-fast-agent" });
+
+  mockAgent.onRequest(AGENT_METHODS.initialize, async () => ({
+    protocolVersion: PROTOCOL_VERSION,
+    agentInfo: { name: "mock-codex", version: "1.0.0" },
+    agentCapabilities: {},
+  }));
+
+  mockAgent.onRequest(AGENT_METHODS.session_new, async () => ({
+    sessionId: "sess_fast_1",
+    modes: { currentModeId: "workspace-write", availableModes: [{ id: "workspace-write", name: "Workspace Write" }] },
+    models: { currentModelId: "gpt-5.3-codex", availableModels: [{ modelId: "gpt-5.3-codex", name: "GPT-5.3 Codex" }] },
+    configOptions: [
+      {
+        id: "fast-mode",
+        name: "Fast mode",
+        category: "speed",
+        type: "select",
+        currentValue: fastModeValue,
+        options: [
+          { value: "off", name: "Off" },
+          { value: "on", name: "On" },
+        ],
+      },
+    ],
+  }));
+
+  mockAgent.onRequest(AGENT_METHODS.session_set_config_option, async (ctx) => {
+    if (ctx.params.configId === "fast-mode") {
+      fastModeValue = ctx.params.value;
+    }
+    return {
+      configOptions: [
+        {
+          id: "fast-mode",
+          name: "Fast mode",
+          category: "speed",
+          type: "select",
+          currentValue: fastModeValue,
+          options: [
+            { value: "off", name: "Off" },
+            { value: "on", name: "On" },
+          ],
+        },
+      ],
+    };
+  });
+
+  const conn = mockAgent.connect(ndJsonStream(Writable.toWeb(s2c), Readable.toWeb(c2s)));
+  const bridge = new CodexAcpBridge({
+    defaultCwd: process.cwd(),
+    createStream: () => ({
+      stream: ndJsonStream(Writable.toWeb(c2s), Readable.toWeb(s2c)),
+      dispose: () => conn.signal.aborted || c2s.destroy(),
+    }),
+  });
+
+  try {
+    const created = await bridge.startSession({ title: "Fast Mode 测试" });
+    const fastOpt = created.configOptions.find((o) => o.id === "fast-mode");
+    assert.equal(fastOpt?.currentValue, "off");
+    assert.equal(fastModeValue, "off");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("CodexAcpBridge 异步派发写入事件文件、支持权限审批迁移与结构化摘要提取", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-events-"));
+  const harness = createInMemoryAcpHarness({ requirePermission: true });
+  const bridge = new CodexAcpBridge({
+    dataDir,
+    defaultCwd: process.cwd(),
+    createStream: harness.createStream,
+  });
+
+  try {
+    const created = await bridge.startSession({ title: "异步事件测试", createdBy: "model" });
+    const started = await bridge.sendPrompt({
+      sessionId: created.sessionId,
+      prompt: "修改配置并检查",
+      author: "model",
+      wait: false,
+    });
+    assert.equal(started.started, true);
+    assert.ok(started.turnId);
+    assert.ok(started.eventFile);
+
+    // 等待出现 waiting_permission 事件落盘
+    let evt = null;
+    for (let i = 0; i < 40; i++) {
+      try {
+        evt = JSON.parse(await fs.readFile(started.eventFile, "utf-8"));
+        if (evt.status === "waiting_permission") break;
+      } catch {
+        // 文件写入中
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(evt?.status, "waiting_permission");
+    assert.equal(evt.pendingPermissions.length, 1);
+
+    // 审批通过并等待回合完成
+    await bridge.respondPermission({
+      permissionId: evt.pendingPermissions[0].permissionId,
+      optionId: "allow_once",
+    });
+    for (let i = 0; i < 40; i++) {
+      evt = JSON.parse(await fs.readFile(started.eventFile, "utf-8"));
+      if (evt.status === "completed") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(evt.status, "completed");
+    assert.equal(evt.turnId, started.turnId);
+    assert.equal(evt.summary.assistantText, "收到：修改配置并检查");
+    assert.equal(evt.summary.toolCallsCount, 0);
+  } finally {
+    await bridge.close();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("buildTurnSummary 正确提取改动文件、执行命令与回复文本", async () => {
+  const { buildTurnSummary } = await import("../server/acp-client.mjs");
+  const summary = buildTurnSummary(
+    {
+      timeline: [
+        { kind: "user", text: "旧回合" },
+        { kind: "assistant", text: "旧回复" },
+        { kind: "user", text: "新回合" },
+        {
+          kind: "tool_call",
+          toolKind: "edit",
+          title: "Edit a.js",
+          locations: [{ path: "src/b.js" }],
+          content: [{ type: "diff", path: "src/a.js", oldText: "1", newText: "2" }],
+        },
+        {
+          kind: "tool_call",
+          toolKind: "execute",
+          title: "npm test",
+          content: [],
+        },
+        { kind: "assistant", text: "已完成修改并跑通测试" },
+      ],
+    },
+    2,
+  );
+  assert.equal(summary.assistantText, "已完成修改并跑通测试");
+  assert.deepEqual(summary.modifiedFiles, ["src/a.js", "src/b.js"]);
+  assert.deepEqual(summary.commandsRun, ["npm test"]);
+  assert.equal(summary.toolCallsCount, 2);
+});
+
+test("CodexAcpBridge 在切号与重连时自动失效旧模型缓存并清理过期项目默认模型", async () => {
+  const { readDiskAuthFingerprint } = await import("../server/acp-client.mjs");
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-auth-"));
+  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), "codex-home-"));
+
+  let activeEmail = "accountA@example.com";
+  let availableModels = [
+    { value: "model-pro", name: "Model Pro" },
+    { value: "model-std", name: "Model Std" },
+  ];
+  let currentModel = "model-pro";
+
+  const createStream = () => {
+    const clientToAgent = new TransformStream();
+    const agentToClient = new TransformStream();
+    const mockAgent = createAcpAgent({ name: "mock-auth-agent" });
+
+    mockAgent.onRequest(AGENT_METHODS.initialize, async () => ({
+      protocolVersion: PROTOCOL_VERSION,
+      agentInfo: { name: "mock-codex", version: "1.0.0" },
+      agentCapabilities: {},
+    }));
+    mockAgent.onRequest("authentication/status", undefined, async () => ({
+      type: "chat-gpt",
+      email: activeEmail,
+    }));
+    mockAgent.onRequest("session/options", undefined, async () => ({
+      modes: { currentModeId: "workspace-write", availableModes: [{ id: "workspace-write", name: "Workspace" }] },
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: availableModels[0].value,
+          options: availableModels,
+        },
+      ],
+    }));
+    mockAgent.onRequest(AGENT_METHODS.session_new, async () => ({
+      sessionId: `sess_${activeEmail}`,
+      modes: { currentModeId: "workspace-write", availableModes: [{ id: "workspace-write", name: "Workspace" }] },
+      models: { currentModelId: availableModels[0].value, availableModels: [] },
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: availableModels[0].value,
+          options: availableModels,
+        },
+      ],
+    }));
+    mockAgent.onRequest(AGENT_METHODS.session_set_config_option, async (ctx) => {
+      if (ctx.params.configId === "model") {
+        if (!availableModels.some((m) => m.value === ctx.params.value)) {
+          throw new Error("Model not supported");
+        }
+        currentModel = ctx.params.value;
+      }
+      return {
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: currentModel,
+            options: availableModels,
+          },
+        ],
+      };
+    });
+
+    const conn = mockAgent.connect({
+      readable: clientToAgent.readable,
+      writable: agentToClient.writable,
+    });
+    return {
+      stream: {
+        readable: agentToClient.readable,
+        writable: clientToAgent.writable,
+      },
+      dispose: () => conn.close(),
+    };
+  };
+
+  const bridge = new CodexAcpBridge({
+    dataDir,
+    defaultCwd: process.cwd(),
+    codexHome,
+    createStream,
+  });
+
+  try {
+    // 1. 验证磁盘账号指纹随外部切号变化且不暴露明文 token
+    await fs.writeFile(
+      path.join(codexHome, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "acc-a", access_token: "secret-a" } }),
+    );
+    const fpA = readDiskAuthFingerprint(codexHome);
+    assert.equal(fpA?.accountId, "acc-a");
+
+    await bridge.manageProject({
+      action: "set_defaults",
+      cwd: process.cwd(),
+      defaults: { modelId: "model-pro" },
+    });
+    const optsA = await bridge.getSessionOptions({ cwd: process.cwd() });
+    assert.ok(
+      optsA.configOptions.length > 0,
+      `optsA 为空: ${JSON.stringify({ optsA, meta: bridge.getRuntimeMeta() })}`,
+    );
+    assert.equal(optsA.configOptions[0].options.length, 2);
+    assert.equal(bridge.getRuntimeMeta().authStatus?.email, "accountA@example.com");
+
+    // 2. 模拟外部切换到无 model-pro 权限的账号 B 并重连
+    activeEmail = "accountB@example.com";
+    availableModels = [{ value: "model-std", name: "Model Std" }];
+    currentModel = "model-std";
+    await fs.writeFile(
+      path.join(codexHome, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "acc-b", access_token: "secret-b" } }),
+    );
+    const fpB = readDiskAuthFingerprint(codexHome);
+    assert.notEqual(fpB?.fingerprint, fpA?.fingerprint);
+
+    const reconnected = await bridge.reconnect({ cwd: process.cwd(), refreshOptions: true });
+    assert.equal(reconnected.authStatus?.email, "accountB@example.com");
+    assert.deepEqual(
+      reconnected.configOptions[0].options.map((o) => o.value),
+      ["model-std"],
+    );
+
+    // 3. 项目默认配置中残留 model-pro 时，新建会话应自动回退到 model-std 并清理过期默认值
+    const defaults = bridge.getProjectDefaults(process.cwd());
+    const snap = await bridge.startSession({
+      cwd: process.cwd(),
+      modelId: defaults.modelId,
+      modelFromDefaults: true,
+    });
+    assert.equal(snap.models.currentModelId, "model-std");
+    assert.equal(bridge.getProjectDefaults(process.cwd()).modelId, undefined);
+  } finally {
+    await bridge.close();
+    await fs.rm(dataDir, { recursive: true, force: true });
+    await fs.rm(codexHome, { recursive: true, force: true });
+  }
+});
+
+test("normalizeRateLimits 与 CodexAcpBridge.getRateLimits 正确解析窗口剩余额度与切号刷新", async () => {
+  const { normalizeRateLimits } = await import("../server/acp-client.mjs");
+
+  const parsed = normalizeRateLimits({
+    ordinaryUsageAllowed: true,
+    accountId: "acc-1",
+    rateLimits: {
+      limitId: "codex",
+      planType: "plus",
+      primary: { usedPercent: 6, windowDurationMins: 300, resetsAt: 1797178673 },
+      secondary: { usedPercent: 14, windowDurationMins: 10080, resetsAt: 1797654287 },
+      credits: { hasCredits: true, unlimited: false, balance: "12.5" },
+    },
+  });
+  assert.equal(parsed.primary.leftPercent, 94);
+  assert.equal(parsed.primary.windowLabel, "5h");
+  assert.equal(parsed.primary.resetsAtMs, 1797178673000);
+  assert.equal(parsed.secondary.leftPercent, 86);
+  assert.equal(parsed.secondary.windowLabel, "周");
+  assert.equal(parsed.credits.balance, "12.5");
+  assert.equal(parsed.planType, "plus");
+
+  let callCount = 0;
+  let usedPct = 10;
+  const harness = createInMemoryAcpHarness();
+  const bridge = new CodexAcpBridge({
+    defaultCwd: process.cwd(),
+    createStream: harness.createStream,
+    readRateLimits: async () => {
+      callCount += 1;
+      return {
+        ordinaryUsageAllowed: true,
+        rateLimits: {
+          limitId: "codex",
+          planType: "pro",
+          primary: { usedPercent: usedPct, windowDurationMins: 300, resetsAt: 1797178673 },
+          secondary: { usedPercent: 5, windowDurationMins: 10080, resetsAt: 1797654287 },
+        },
+      };
+    },
+  });
+
+  try {
+    const first = await bridge.getRateLimits();
+    assert.equal(first.primary.leftPercent, 90);
+    assert.equal(callCount, 1);
+
+    // TTL 有效期内直接命中缓存
+    const cached = await bridge.getRateLimits();
+    assert.equal(cached.primary.leftPercent, 90);
+    assert.equal(callCount, 1);
+
+    // 强制刷新时拉取新值
+    usedPct = 25;
+    const refreshed = await bridge.getRateLimits({ forceRefresh: true });
+    assert.equal(refreshed.primary.leftPercent, 75);
+    assert.equal(callCount, 2);
+  } finally {
+    await bridge.close();
+  }
+});
