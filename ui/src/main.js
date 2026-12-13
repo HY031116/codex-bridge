@@ -129,6 +129,9 @@ const state = {
   runTimerInterval: null,
   pollingTimer: null,
   inFlightPoll: false,
+  snapshotSeq: 0,
+  lastPermSignature: "",
+  respondingPermissionId: null,
   connected: false,
   authStatus: null,
   authStale: false,
@@ -176,15 +179,21 @@ function escapeHtml(text) {
 }
 
 function formatInlineMarkdown(raw) {
-  return escapeHtml(raw)
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
+  const codeTokens = [];
+  const withPlaceholders = escapeHtml(raw).replace(/`([^`]+)`/g, (_, code) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`<code>${code}</code>`);
+    return `\u0000CODE_${idx}\u0000`;
+  });
+  return withPlaceholders
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a data-ext-link="$2">$1</a>');
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a data-ext-link="$2">$1</a>')
+    .replace(/\u0000CODE_(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] || "");
 }
 
 function renderMarkdownLite(text) {
-  const src = String(text ?? "");
+  const src = String(text ?? "").replace(/\r\n?/g, "\n");
   const parts = src.split(/```([a-zA-Z0-9_.-]*)\n([\s\S]*?)```/g);
   let html = "";
 
@@ -448,8 +457,9 @@ function updateRunTimer() {
   }
 }
 
-function applyServerSnapshot(payload) {
+function applyServerSnapshot(payload, meta = null) {
   if (!payload || typeof payload !== "object") return;
+  const isStaleRequest = Boolean(meta?.requestSeq && meta.requestSeq < state.snapshotSeq);
   if (payload.pluginRoot) {
     state.pluginRoot = payload.pluginRoot;
   }
@@ -489,46 +499,54 @@ function applyServerSnapshot(payload) {
   if (Array.isArray(payload.sessions)) {
     state.sessions = payload.sessions;
   }
-  if (!state.draftingNew) {
+  if (!state.draftingNew && !isStaleRequest) {
     if (payload.activeSessionId !== undefined && !state.activeSessionId) {
       state.activeSessionId = payload.activeSessionId;
     }
     if (payload.session !== undefined) {
       const s = payload.session;
       const sid = s?.sessionId;
-      const prevStatus = sid ? state.prevSessionStatus.get(sid) : undefined;
-      state.session = s;
-      if (sid) {
-        state.activeSessionId = sid;
-        el.titleInput.value = s.title || "";
-        state.prevSessionStatus.set(sid, s.status || "idle");
-      }
-      if (s?.status === "running" && !state.runStartedAt) {
-        state.runStartedAt = Date.now();
-      } else if (s?.status !== "running") {
-        state.runStartedAt = null;
-      }
+      // 若用户在后台轮询期间已切换到其他会话，丢弃旧会话快照避免弹回
+      const switchedAway = Boolean(
+        state.activeSessionId && sid && sid !== state.activeSessionId && meta?.expectedSessionId && meta.expectedSessionId !== state.activeSessionId,
+      );
+      if (!switchedAway) {
+        const prevStatus = sid ? state.prevSessionStatus.get(sid) : undefined;
+        state.session = s;
+        if (sid) {
+          state.activeSessionId = sid;
+          if (document.activeElement !== el.titleInput) {
+            el.titleInput.value = s.title || "";
+          }
+          state.prevSessionStatus.set(sid, s.status || "idle");
+        }
+        if (s?.status === "running" && !state.runStartedAt) {
+          state.runStartedAt = Date.now();
+        } else if (s?.status !== "running") {
+          state.runStartedAt = null;
+        }
 
-      // 开启“自动回传”时，检测到会话从运行中/审批中完成为 idle，自动把结构化交接摘要发回主对话
-      if (
-        state.autoHandoff &&
-        state.canMessageHost &&
-        s &&
-        sid &&
-        (prevStatus === "running" || prevStatus === "waiting_permission") &&
-        s.status === "idle"
-      ) {
-        const lastAssistant = [...(s.timeline || [])].reverse().find((i) => i.kind === "assistant");
-        const handoffKey = `${sid}:${lastAssistant?.id || s.lastTurnId || s.updatedAt}`;
-        if (lastAssistant?.text && state.lastAutoHandoffKey.get(sid) !== handoffKey) {
-          state.lastAutoHandoffKey.set(sid, handoffKey);
-          void app
-            .sendMessage({
-              role: "user",
-              content: [{ type: "text", text: buildStructuredHandoffText(s) }],
-            })
-            .then(() => showToast("已自动将 Codex 结果回传给 Antigravity"))
-            .catch(() => {});
+        // 开启“自动回传”时，检测到会话从运行中/审批中完成为 idle，自动把结构化交接摘要发回主对话
+        if (
+          state.autoHandoff &&
+          state.canMessageHost &&
+          s &&
+          sid &&
+          (prevStatus === "running" || prevStatus === "waiting_permission") &&
+          s.status === "idle"
+        ) {
+          const lastAssistant = [...(s.timeline || [])].reverse().find((i) => i.kind === "assistant");
+          const handoffKey = `${sid}:${lastAssistant?.id || s.lastTurnId || s.updatedAt}`;
+          if (lastAssistant?.text && state.lastAutoHandoffKey.get(sid) !== handoffKey) {
+            state.lastAutoHandoffKey.set(sid, handoffKey);
+            void app
+              .sendMessage({
+                role: "user",
+                content: [{ type: "text", text: buildStructuredHandoffText(s) }],
+              })
+              .then(() => showToast("已自动将 Codex 结果回传给 Antigravity"))
+              .catch(() => {});
+          }
         }
       }
     }
@@ -540,10 +558,12 @@ function applyServerSnapshot(payload) {
 
 async function fetchSnapshot(
   sessionId = state.activeSessionId,
-  { includeRemote = false, hydrate = false } = {},
+  { includeRemote = false, hydrate = false, background = false } = {},
 ) {
-  if (!state.connected || state.inFlightPoll) return;
-  state.inFlightPoll = true;
+  if (!state.connected) return;
+  if (background && state.inFlightPoll) return;
+  const requestSeq = ++state.snapshotSeq;
+  if (background) state.inFlightPoll = true;
   try {
     const res = await app.callServerTool({
       name: "codex_app_snapshot",
@@ -554,12 +574,17 @@ async function fetchSnapshot(
       },
     });
     if (res?.structuredContent) {
-      applyServerSnapshot(res.structuredContent);
+      applyServerSnapshot(res.structuredContent, {
+        requestSeq,
+        expectedSessionId: sessionId || null,
+      });
     }
   } catch (err) {
-    showToast(err?.message || "拉取状态失败");
+    if (!background) {
+      showToast(err?.message || "拉取状态失败");
+    }
   } finally {
-    state.inFlightPoll = false;
+    if (background) state.inFlightPoll = false;
   }
 }
 
@@ -570,11 +595,21 @@ function schedulePolling() {
   }
   const st = state.session?.status;
   if (st === "running" || st === "waiting_permission") {
-    state.pollingTimer = setTimeout(() => fetchSnapshot(state.activeSessionId), 300);
+    state.pollingTimer = setTimeout(
+      () => fetchSnapshot(state.activeSessionId, { background: true }),
+      300,
+    );
   }
 }
 
 function renderSidebar() {
+  // 正在行内重命名时跳过侧栏全量重建，避免 300ms 轮询打断输入
+  if (state.editingSessionId) {
+    const activeInput = el.sidebarList.querySelector("[data-inline-rename]");
+    if (activeInput && activeInput.getAttribute("data-inline-rename") === state.editingSessionId) {
+      return;
+    }
+  }
   const query = state.filterText.trim().toLowerCase();
   const collapsedSet = new Set((state.projectPrefs.collapsedProjects || []).map(pathKey));
   const hiddenSet = new Set((state.projectPrefs.hiddenProjects || []).map(pathKey));
@@ -1054,15 +1089,53 @@ function renderTimeline() {
   }
 }
 
+function formatPermissionOptionLabel(rawName) {
+  const text = String(rawName || "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  const prefixMatch = text.match(/^(Yes,\s*and don't ask again for commands that start with\s+)`([\s\S]+)`$/i);
+  if (prefixMatch) {
+    const cmd = prefixMatch[2];
+    if (cmd.length > 42) {
+      return `${prefixMatch[1]}\`${cmd.slice(0, 42)}…\``;
+    }
+    return `${prefixMatch[1]}\`${cmd}\``;
+  }
+  if (text.length > 72) {
+    return `${text.slice(0, 70)}…`;
+  }
+  return text;
+}
+
 function renderPermissions() {
   const perms = state.session?.pendingPermissions || [];
   if (perms.length === 0) {
+    state.lastPermSignature = "";
+    state.respondingPermissionId = null;
     el.permBanner.classList.remove("open");
     return;
   }
   const current = perms[0];
   el.permBanner.classList.add("open");
-  el.permTitle.textContent = `需要批准 (${perms.length})：${current.toolCall?.title || current.toolCall?.kind || "操作"}`;
+
+  const sig = JSON.stringify([
+    current.permissionId,
+    perms.length,
+    current.toolCall?.title || "",
+    current.options || [],
+  ]);
+  const busy = state.respondingPermissionId === current.permissionId;
+
+  if (sig === state.lastPermSignature) {
+    for (const b of el.permActions.querySelectorAll("button")) {
+      b.disabled = busy;
+    }
+    return;
+  }
+  state.lastPermSignature = sig;
+
+  const fullTitle = `需要批准 (${perms.length})：${current.toolCall?.title || current.toolCall?.kind || "操作"}`;
+  el.permTitle.textContent = fullTitle;
+  el.permTitle.title = fullTitle;
   const detailObj = current.toolCall?.rawInput || current.toolCall?.locations || current.toolCall;
   el.permDetail.textContent =
     typeof detailObj === "string" ? detailObj : JSON.stringify(detailObj, null, 2);
@@ -1071,25 +1144,37 @@ function renderPermissions() {
   for (const opt of current.options || []) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.textContent = opt.name || opt.optionId;
+    const rawLabel = opt.name || opt.optionId;
+    btn.textContent = formatPermissionOptionLabel(rawLabel);
+    btn.title = rawLabel;
+    // 仅将单次允许突出为主按钮，永久/前缀放行作为次级按钮，拒绝作为危险按钮
     btn.className =
-      opt.kind === "allow_once" || opt.kind === "allow_always"
+      opt.kind === "allow_once"
         ? "btn primary"
         : opt.kind === "reject_once" || opt.kind === "reject_always"
           ? "btn danger"
           : "btn";
+    btn.disabled = busy;
     btn.onclick = async () => {
-      btn.disabled = true;
+      if (state.respondingPermissionId === current.permissionId) return;
+      state.respondingPermissionId = current.permissionId;
+      for (const b of el.permActions.querySelectorAll("button")) {
+        b.disabled = true;
+      }
       try {
         await app.callServerTool({
           name: "codex_respond_permission",
           arguments: { permissionId: current.permissionId, optionId: opt.optionId },
         });
+        state.respondingPermissionId = null;
         showToast("已提交审批");
         await fetchSnapshot(state.activeSessionId);
       } catch (err) {
+        state.respondingPermissionId = null;
         showToast(err?.message || "审批失败");
-        btn.disabled = false;
+        for (const b of el.permActions.querySelectorAll("button")) {
+          b.disabled = false;
+        }
       }
     };
     el.permActions.appendChild(btn);
@@ -1100,7 +1185,8 @@ function formatResetShort(resetsAtMs) {
   if (!resetsAtMs || !Number.isFinite(resetsAtMs)) return "";
   const d = new Date(resetsAtMs);
   const now = new Date();
-  if (d.toDateString() === now.toDateString()) {
+  const diffMs = resetsAtMs - now.getTime();
+  if (d.toDateString() === now.toDateString() || (diffMs > -300000 && diffMs < 12 * 3600000)) {
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
   }
   return `${d.getMonth() + 1}/${d.getDate()}`;
@@ -1282,6 +1368,9 @@ function startNewDraft(cwd = state.defaultCwd, manual = false) {
   state.activeSessionId = null;
   state.session = null;
   state.optimisticUserText = null;
+  state.runStartedAt = null;
+  state.lastPermSignature = "";
+  state.respondingPermissionId = null;
   state.selectedCwd = cwd || state.defaultCwd;
   applyProjectDefaults(state.selectedCwd);
   state.lastRenderedSignature = "";
@@ -1858,6 +1947,9 @@ el.sidebarList.onclick = async (e) => {
     state.draftingNew = false;
     state.optimisticUserText = null;
     state.activeSessionId = sessionId;
+    state.runStartedAt = null;
+    state.lastPermSignature = "";
+    state.respondingPermissionId = null;
     state.lastRenderedSignature = "";
     closeMobileSidebar();
     renderSidebar();
@@ -1959,12 +2051,20 @@ el.timeline.onclick = async (e) => {
   const extLink = e.target.closest("[data-ext-link]");
   if (extLink) {
     const url = extLink.getAttribute("data-ext-link");
-    if (url && state.canOpenLinks) {
+    if (!url) return;
+    if (state.canOpenLinks) {
       try {
         await app.openLink({ url });
+        return;
       } catch {
-        // 忽略链接打开失败
+        // 降级为复制链接
       }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast("已复制链接");
+    } catch {
+      showToast(url);
     }
     return;
   }
