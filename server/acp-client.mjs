@@ -1147,8 +1147,8 @@ export class CodexAcpBridge {
         env: {
           ...process.env,
           ...(codexPath ? { CODEX_PATH: codexPath } : {}),
-          // 保持工作区安全默认值，同时允许会话内切换
-          INITIAL_AGENT_MODE: process.env.INITIAL_AGENT_MODE || "workspace-write",
+          // 默认采用自动审查模式（agent）降低日常打断，同时允许按项目偏好或会话内随时切换
+          INITIAL_AGENT_MODE: process.env.INITIAL_AGENT_MODE || "agent",
         },
         windowsHide: true,
       });

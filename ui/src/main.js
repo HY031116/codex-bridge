@@ -24,7 +24,7 @@ const FALLBACK_SLASH_COMMANDS = [
 const MODE_META = {
   "workspace-write": { label: "帮我批准", desc: "工作区可写，敏感操作需确认" },
   "read-only": { label: "只读模式", desc: "仅分析与审查，不修改文件" },
-  agent: { label: "自动执行", desc: "常规操作自动执行" },
+  agent: { label: "自动执行", desc: "自动安全审查，常规操作免打扰放行" },
   "agent-full-access": { label: "全权限", desc: "无沙盒限制（高风险）" },
 };
 
@@ -105,7 +105,7 @@ const state = {
   workspaceRoots: [],
   selectedCwd: "",
   userPickedCwd: false,
-  draftModeId: "workspace-write",
+  draftModeId: "agent",
   draftModelId: "",
   draftEffort: "",
   defaultConfigOptions: [],
@@ -743,7 +743,7 @@ function getActiveConfigValues() {
     configOpts.find((o) => o.id === "reasoning_effort" || o.category === "thought_level") || null;
 
   const currentMode = isDraft
-    ? state.draftModeId || modeOpt?.currentValue || "workspace-write"
+    ? state.draftModeId || modeOpt?.currentValue || "agent"
     : modeOpt?.currentValue || s?.modes?.currentModeId || state.draftModeId;
 
   const currentModel = isDraft
@@ -813,7 +813,7 @@ function renderHeaderAndControls() {
 
   const { modeOpt, modelOpt, effortOpt, currentMode, currentModel, currentEffort } =
     getActiveConfigValues();
-  el.modePickerLabel.textContent = MODE_META[currentMode]?.label || currentMode || "帮我批准";
+  el.modePickerLabel.textContent = MODE_META[currentMode]?.label || currentMode || "自动执行";
 
   if (modelOpt && Array.isArray(modelOpt.options)) {
     const found = flattenConfigOptions(modelOpt).find((o) => o.value === currentModel);
