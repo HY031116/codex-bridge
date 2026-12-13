@@ -668,3 +668,73 @@ test("normalizeRateLimits 与 CodexAcpBridge.getRateLimits 正确解析窗口剩
     await bridge.close();
   }
 });
+
+test("CodexAcpBridge 支持独立插件设置持久化及隐藏目录与项目偏好清理", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-settings-"));
+  const harness = createInMemoryAcpHarness();
+
+  const bridge = new CodexAcpBridge({
+    dataDir,
+    defaultCwd: process.cwd(),
+    createStream: harness.createStream,
+  });
+
+  try {
+    const initial = bridge.getPluginSettings();
+    assert.equal(initial.defaultModeId, "agent");
+    assert.equal(initial.showQuota, true);
+
+    const updated = await bridge.updatePluginSettings({
+      defaultModeId: "workspace-write",
+      defaultModelId: "gpt-5.3-codex",
+      defaultFastMode: true,
+      autoHandoffDefault: true,
+      showQuota: false,
+    });
+    assert.equal(updated.pluginSettings.defaultModeId, "workspace-write");
+    assert.equal(updated.pluginSettings.defaultFastMode, true);
+    assert.equal(updated.pluginSettings.autoHandoffDefault, true);
+    assert.equal(updated.pluginSettings.showQuota, false);
+    assert.equal(updated.needsReconnect, false);
+
+    // 新实例重新加载应从 settings.json 读到持久化的插件配置
+    const bridge2 = new CodexAcpBridge({
+      dataDir,
+      defaultCwd: process.cwd(),
+      createStream: createInMemoryAcpHarness().createStream,
+    });
+    try {
+      await bridge2.loadPersistedIndex();
+      const loaded = bridge2.getPluginSettings();
+      assert.equal(loaded.defaultModeId, "workspace-write");
+      assert.equal(loaded.defaultModelId, "gpt-5.3-codex");
+      assert.equal(loaded.showQuota, false);
+
+      const sampleProj = path.join(os.tmpdir(), "demo-proj");
+      await bridge2.manageProject({ action: "remove", cwd: sampleProj });
+      await bridge2.manageProject({
+        action: "set_defaults",
+        cwd: sampleProj,
+        defaults: { modeId: "read-only" },
+      });
+      assert.equal(bridge2.projectPrefs.hiddenProjects.length, 1);
+      assert.equal(bridge2.getProjectDefaults(sampleProj).modeId, "read-only");
+
+      await bridge2.manageProject({ action: "unhide", cwd: sampleProj });
+      await bridge2.manageProject({ action: "clear_defaults", cwd: sampleProj });
+      assert.equal(bridge2.projectPrefs.hiddenProjects.length, 0);
+      assert.deepEqual(bridge2.getProjectDefaults(sampleProj), {});
+
+      // 无效二进制路径覆盖应给出明确中文提示
+      await assert.rejects(
+        () => bridge2.updatePluginSettings({ codexBinaryOverride: path.join(dataDir, "missing-codex.exe") }),
+        /不存在/,
+      );
+    } finally {
+      await bridge2.close();
+    }
+  } finally {
+    await bridge.close();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

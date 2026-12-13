@@ -276,6 +276,12 @@
       .side-footer.stale .account-label {
         color: var(--warn);
       }
+      .side-footer-actions {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+        flex-shrink: 0;
+      }
 
       .side-quota {
         flex-shrink: 0;
@@ -1410,6 +1416,178 @@
         opacity: 1;
         transform: translateX(-50%) translateY(0);
       }
+
+      /* 插件独立设置弹窗 */
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.54);
+        backdrop-filter: blur(4px);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 14px;
+        z-index: 75;
+      }
+      .modal-backdrop.open {
+        display: flex;
+      }
+      .settings-modal {
+        width: 100%;
+        max-width: 472px;
+        max-height: calc(100vh - 28px);
+        background: var(--bg-side);
+        border: 1px solid var(--border-1);
+        border-radius: 14px;
+        box-shadow: var(--shadow-lg);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        animation: popIn 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
+      }
+      .settings-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 15px;
+        border-bottom: 1px solid var(--border-2);
+        flex-shrink: 0;
+      }
+      .settings-head-title {
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--fg-1);
+      }
+      .settings-head-sub {
+        font-size: 11px;
+        color: var(--fg-3);
+        margin-top: 1px;
+      }
+      .settings-body {
+        padding: 12px 15px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        min-height: 0;
+      }
+      .settings-section {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 11px;
+        border-radius: 10px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-2);
+      }
+      .settings-sec-title {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--fg-2);
+      }
+      .settings-grid-2 {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      @media (max-width: 480px) {
+        .settings-grid-2 {
+          grid-template-columns: 1fr;
+        }
+      }
+      .settings-toggle {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 4px 0;
+        cursor: pointer;
+        user-select: none;
+      }
+      .settings-toggle-text {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        min-width: 0;
+      }
+      .settings-toggle-label {
+        font-size: 12px;
+        color: var(--fg-1);
+        font-weight: 500;
+      }
+      .settings-toggle-desc {
+        font-size: 11px;
+        color: var(--fg-3);
+      }
+      .settings-toggle input[type="checkbox"] {
+        width: 15px;
+        height: 15px;
+        accent-color: var(--accent);
+        flex-shrink: 0;
+        cursor: pointer;
+      }
+      .settings-meta-box {
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--fg-2);
+        background: var(--bg-main);
+        border: 1px solid var(--border-1);
+        border-radius: 8px;
+        padding: 7px 9px;
+        line-height: 1.5;
+        word-break: break-all;
+      }
+      .settings-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .settings-item-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border-radius: 8px;
+        background: var(--bg-main);
+        border: 1px solid var(--border-2);
+      }
+      .settings-item-info {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .settings-item-name {
+        font-size: 12px;
+        color: var(--fg-1);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .settings-item-sub {
+        font-size: 10.5px;
+        color: var(--fg-3);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .settings-foot {
+        padding: 10px 15px;
+        border-top: 1px solid var(--border-2);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-shrink: 0;
+        background: var(--bg-side);
+      }
+      .settings-foot-right {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
     </style>
   </head>
   <body>
@@ -1476,14 +1654,22 @@
             <span id="accountStatusDot" class="account-dot off"></span>
             <span id="accountStatusLabel" class="account-label">未连接</span>
           </div>
-          <button id="reconnectBtn" class="icon-btn" type="button" title="重连 Codex 并刷新账号与模型列表">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 2v6h-6"></path>
-              <path d="M3 12a9 9 0 0 1 15-6.7L21 8"></path>
-              <path d="M3 22v-6h6"></path>
-              <path d="M21 12a9 9 0 0 1-15 6.7L3 16"></path>
-            </svg>
-          </button>
+          <div class="side-footer-actions">
+            <button id="reconnectBtn" class="icon-btn" type="button" title="重连 Codex 并刷新账号与模型列表">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 2v6h-6"></path>
+                <path d="M3 12a9 9 0 0 1 15-6.7L21 8"></path>
+                <path d="M3 22v-6h6"></path>
+                <path d="M21 12a9 9 0 0 1-15 6.7L3 16"></path>
+              </svg>
+            </button>
+            <button id="settingsBtn" class="icon-btn" type="button" title="插件设置（默认模式、模型、自动回传与项目偏好）">
+              <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+              </svg>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -1538,7 +1724,10 @@
           <div class="drawer-inner">
             <div class="drawer-head">
               <span>会话管理与高级参数</span>
-              <button id="closeConfigBtn" type="button" class="btn ghost">关闭</button>
+              <div style="display:flex;align-items:center;gap:4px">
+                <button id="drawerSettingsBtn" type="button" class="btn ghost">插件设置</button>
+                <button id="closeConfigBtn" type="button" class="btn ghost">关闭</button>
+              </div>
             </div>
             <div class="field-group">
               <label for="titleInput">当前会话标题</label>
@@ -1624,6 +1813,96 @@
           </div>
         </div>
       </main>
+
+      <!-- 插件独立配置弹窗 -->
+      <div id="settingsModal" class="modal-backdrop">
+        <div class="settings-modal" role="dialog" aria-modal="true" aria-label="插件独立设置">
+          <div class="settings-head">
+            <div>
+              <div class="settings-head-title">Codex Bridge 插件设置</div>
+              <div class="settings-head-sub">仅保存在插件本地，不影响 Codex App 的 config.toml</div>
+            </div>
+            <button id="settingsCloseBtn" type="button" class="icon-btn" title="关闭设置">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+
+          <div class="settings-body">
+            <div class="settings-section">
+              <div class="settings-sec-title">新建会话全局默认</div>
+              <div class="field-group">
+                <label for="setDefaultMode">默认权限模式（未被项目单独覆盖时生效）</label>
+                <select id="setDefaultMode" class="field">
+                  <option value="agent">自动执行 (agent · 推荐，自动安全审查)</option>
+                  <option value="workspace-write">帮我批准 (workspace-write · 敏感操作确认)</option>
+                  <option value="read-only">只读模式 (read-only · 仅分析不改动)</option>
+                  <option value="agent-full-access">全权限 (agent-full-access · 免审批)</option>
+                </select>
+              </div>
+              <div class="settings-grid-2">
+                <div class="field-group">
+                  <label for="setDefaultModel">全局默认模型</label>
+                  <select id="setDefaultModel" class="field"></select>
+                </div>
+                <div class="field-group">
+                  <label for="setDefaultEffort">全局默认推理强度</label>
+                  <select id="setDefaultEffort" class="field"></select>
+                </div>
+              </div>
+              <label class="settings-toggle">
+                <span class="settings-toggle-text">
+                  <span class="settings-toggle-label">新建会话默认开启 Fast 模式</span>
+                  <span class="settings-toggle-desc">开启后跳过插件默认的关闭 Fast mode 保护</span>
+                </span>
+                <input id="setDefaultFastMode" type="checkbox" />
+              </label>
+            </div>
+
+            <div class="settings-section">
+              <div class="settings-sec-title">界面与联动默认行为</div>
+              <label class="settings-toggle">
+                <span class="settings-toggle-text">
+                  <span class="settings-toggle-label">打开面板默认开启「自动回传」</span>
+                  <span class="settings-toggle-desc">Codex 完成后自动把结果摘要发送回 Antigravity 对话</span>
+                </span>
+                <input id="setAutoHandoffDefault" type="checkbox" />
+              </label>
+              <label class="settings-toggle">
+                <span class="settings-toggle-text">
+                  <span class="settings-toggle-label">显示 5h / 周剩余额度信息</span>
+                  <span class="settings-toggle-desc">在左侧栏底部与顶栏显示当前账号额度条</span>
+                </span>
+                <input id="setShowQuota" type="checkbox" />
+              </label>
+            </div>
+
+            <div class="settings-section">
+              <div class="settings-sec-title">内核与运行环境</div>
+              <div id="settingsRuntimeMeta" class="settings-meta-box">正在读取运行环境…</div>
+              <div class="field-group">
+                <label for="setBinaryOverride">自定义 codex.exe 路径（留空则自动探测最新版本）</label>
+                <input id="setBinaryOverride" class="field" type="text" placeholder="例如 C:\...\codex.exe（留空=自动探测）" />
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="settings-sec-title">项目级独立偏好与隐藏目录</div>
+              <div id="settingsProjectList" class="settings-list"></div>
+            </div>
+          </div>
+
+          <div class="settings-foot">
+            <button id="settingsResetBtn" type="button" class="btn ghost">恢复默认</button>
+            <div class="settings-foot-right">
+              <button id="settingsCancelBtn" type="button" class="btn">取消</button>
+              <button id="settingsSaveBtn" type="button" class="btn primary">保存设置</button>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <!-- 统一自定义磨砂弹出菜单 -->
       <div id="popoverMenu" class="popover-menu"></div>

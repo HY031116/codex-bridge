@@ -350,7 +350,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         effort: args.effort ?? prefs.effort,
         modelFromDefaults: !args.modelId && Boolean(prefs.modelId),
         effortFromDefaults: !args.effort && Boolean(prefs.effort),
-        fastMode: args.fastMode ?? false,
+        fastMode: args.fastMode,
         worktree,
         createdBy: args.createdBy || "model",
       });
@@ -393,9 +393,15 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         const list = await activeBridge.listSessions();
         targetSessionId = list.activeSessionId;
         if (!targetSessionId) {
+          const baseCwd = args.cwd || ws.defaultCwd;
+          const prefs = activeBridge.getProjectDefaults(baseCwd);
           const created = await activeBridge.startSession({
-            cwd: args.cwd || ws.defaultCwd,
-            modeId: args.modeId,
+            cwd: baseCwd,
+            modeId: args.modeId ?? prefs.modeId,
+            modelId: prefs.modelId,
+            effort: prefs.effort,
+            modelFromDefaults: Boolean(prefs.modelId),
+            effortFromDefaults: Boolean(prefs.effort),
             createdBy: args.author || "model",
           });
           targetSessionId = created.sessionId;
@@ -713,7 +719,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       title: "Manage Codex Projects",
       description: "Add, remove, or toggle collapse state for a project directory.",
       inputSchema: z.object({
-        action: z.enum(["add", "remove", "toggle_collapse", "set_defaults"]),
+        action: z.enum(["add", "remove", "toggle_collapse", "set_defaults", "unhide", "clear_defaults"]),
         cwd: z.string(),
         defaults: z.record(z.string(), z.any()).optional(),
       }),
@@ -807,6 +813,49 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       return okResult("ok", {
         ...activeBridge.getRuntimeMeta(),
         rateLimits,
+      });
+    },
+  );
+
+  server.registerTool(
+    "codex_app_settings",
+    {
+      title: "Codex Plugin Settings",
+      description: "Read, update, or reset codex-bridge independent plugin settings.",
+      inputSchema: z.object({
+        action: z.enum(["get", "update", "reset"]).default("get"),
+        settings: z.record(z.string(), z.any()).optional(),
+        reconnectIfNeeded: z.boolean().optional(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ action = "get", settings, reconnectIfNeeded = true } = {}) => {
+      const ws = await resolveWorkspaceContext();
+      if (action === "get") {
+        await activeBridge.loadPersistedIndex();
+        return okResult("ok", {
+          ...activeBridge.getRuntimeMeta(),
+          defaultConfigOptions: activeBridge.cachedConfigOptions,
+        });
+      }
+
+      const res = await activeBridge.updatePluginSettings(settings, {
+        reset: action === "reset",
+      });
+      let reconnected = false;
+      if (res.needsReconnect && reconnectIfNeeded) {
+        await activeBridge.reconnect({ cwd: ws.defaultCwd, refreshOptions: true });
+        reconnected = true;
+      }
+      const opts = await activeBridge.getSessionOptions({
+        cwd: ws.defaultCwd,
+        forceRefresh: reconnected,
+      });
+      return okResult("ok", {
+        ...activeBridge.getRuntimeMeta(),
+        defaultConfigOptions: opts.configOptions,
+        needsReconnect: res.needsReconnect,
+        reconnected,
       });
     },
   );

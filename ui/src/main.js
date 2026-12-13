@@ -61,6 +61,22 @@ const el = {
   accountStatusDot: document.getElementById("accountStatusDot"),
   accountStatusLabel: document.getElementById("accountStatusLabel"),
   reconnectBtn: document.getElementById("reconnectBtn"),
+  settingsBtn: document.getElementById("settingsBtn"),
+  drawerSettingsBtn: document.getElementById("drawerSettingsBtn"),
+  settingsModal: document.getElementById("settingsModal"),
+  settingsCloseBtn: document.getElementById("settingsCloseBtn"),
+  setDefaultMode: document.getElementById("setDefaultMode"),
+  setDefaultModel: document.getElementById("setDefaultModel"),
+  setDefaultEffort: document.getElementById("setDefaultEffort"),
+  setDefaultFastMode: document.getElementById("setDefaultFastMode"),
+  setAutoHandoffDefault: document.getElementById("setAutoHandoffDefault"),
+  setShowQuota: document.getElementById("setShowQuota"),
+  settingsRuntimeMeta: document.getElementById("settingsRuntimeMeta"),
+  setBinaryOverride: document.getElementById("setBinaryOverride"),
+  settingsProjectList: document.getElementById("settingsProjectList"),
+  settingsResetBtn: document.getElementById("settingsResetBtn"),
+  settingsCancelBtn: document.getElementById("settingsCancelBtn"),
+  settingsSaveBtn: document.getElementById("settingsSaveBtn"),
   headerTitleText: document.getElementById("headerTitleText"),
   headerProjectBadge: document.getElementById("headerProjectBadge"),
   headerWorktreeBadge: document.getElementById("headerWorktreeBadge"),
@@ -136,6 +152,19 @@ const state = {
   authStatus: null,
   authStale: false,
   codexBinaryVersion: null,
+  codexBinaryPath: null,
+  dataDir: null,
+  pluginSettings: {
+    defaultModeId: "agent",
+    defaultModelId: "",
+    defaultEffort: "",
+    defaultFastMode: false,
+    autoHandoffDefault: false,
+    showQuota: true,
+    codexBinaryOverride: "",
+  },
+  settingsInitialized: false,
+  savingSettings: false,
   rateLimits: null,
   rateLimitsLoading: false,
   backendNeedsReload: false,
@@ -337,13 +366,13 @@ function sanitizeDraftConfigFromOptions() {
 }
 
 function applyProjectDefaults(cwd) {
+  const gs = state.pluginSettings || {};
   const map = state.projectPrefs.projectDefaults || {};
   const matchedKey = Object.keys(map).find((k) => pathKey(k) === pathKey(cwd));
-  if (matchedKey) {
-    if (map[matchedKey]?.modeId) state.draftModeId = map[matchedKey].modeId;
-    if (map[matchedKey]?.modelId) state.draftModelId = map[matchedKey].modelId;
-    if (map[matchedKey]?.effort) state.draftEffort = map[matchedKey].effort;
-  }
+  const entry = matchedKey ? map[matchedKey] || {} : {};
+  state.draftModeId = entry.modeId || gs.defaultModeId || "agent";
+  state.draftModelId = entry.modelId || gs.defaultModelId || "";
+  state.draftEffort = entry.effort || gs.defaultEffort || "";
   sanitizeDraftConfigFromOptions();
 }
 
@@ -472,6 +501,20 @@ function applyServerSnapshot(payload, meta = null) {
   if (payload.codexBinaryVersion !== undefined) {
     state.codexBinaryVersion = payload.codexBinaryVersion;
   }
+  if (payload.codexBinaryPath !== undefined) {
+    state.codexBinaryPath = payload.codexBinaryPath;
+  }
+  if (payload.dataDir !== undefined) {
+    state.dataDir = payload.dataDir;
+  }
+  if (payload.pluginSettings && typeof payload.pluginSettings === "object") {
+    state.pluginSettings = { ...state.pluginSettings, ...payload.pluginSettings };
+    if (!state.settingsInitialized) {
+      state.settingsInitialized = true;
+      state.autoHandoff = Boolean(state.pluginSettings.autoHandoffDefault);
+      applyProjectDefaults(state.selectedCwd || state.defaultCwd);
+    }
+  }
   if (payload.rateLimits !== undefined) {
     state.rateLimits = payload.rateLimits;
   }
@@ -490,10 +533,13 @@ function applyServerSnapshot(payload, meta = null) {
   }
   if (payload.defaultCwd) {
     const prevDefault = state.defaultCwd;
+    const prevSelected = state.selectedCwd;
     state.defaultCwd = payload.defaultCwd;
     if (!state.userPickedCwd || !state.selectedCwd || state.selectedCwd === prevDefault) {
       state.selectedCwd = payload.defaultCwd;
-      applyProjectDefaults(state.selectedCwd);
+      if (!prevSelected || prevDefault !== payload.defaultCwd) {
+        applyProjectDefaults(state.selectedCwd);
+      }
     }
   }
   if (Array.isArray(payload.sessions)) {
@@ -1211,6 +1257,12 @@ function quotaLevelClass(leftPercent, exhausted = false) {
 }
 
 function renderQuotaDisplay() {
+  const showQuota = state.pluginSettings?.showQuota !== false;
+  if (!showQuota) {
+    if (el.sideQuota) el.sideQuota.style.display = "none";
+    if (el.headerQuotaPill) el.headerQuotaPill.style.display = "none";
+    return;
+  }
   const rl = state.rateLimits;
   const isApiKey = state.authStatus?.type === "api-key";
   if (el.sideQuota) {
@@ -1343,6 +1395,140 @@ function render() {
   renderConfigDrawer();
   renderTimeline();
   renderPermissions();
+  if (el.settingsModal?.classList.contains("open")) {
+    renderSettingsRuntimeAndProjects();
+  }
+}
+
+function getAllModelOptionsForSettings() {
+  const opts =
+    (Array.isArray(state.defaultConfigOptions) && state.defaultConfigOptions.length > 0
+      ? state.defaultConfigOptions
+      : state.session?.configOptions) || [];
+  const modelOpt = opts.find((o) => o.id === "model" || o.category === "model");
+  const effortOpt = opts.find((o) => o.id === "reasoning_effort" || o.category === "thought_level");
+  return {
+    models: modelOpt ? flattenConfigOptions(modelOpt) : [],
+    efforts: effortOpt ? flattenConfigOptions(effortOpt) : [],
+  };
+}
+
+function renderSettingsRuntimeAndProjects() {
+  if (el.settingsRuntimeMeta) {
+    const binVer = state.codexBinaryVersion ? `v${state.codexBinaryVersion}` : "未识别";
+    const binPath = state.codexBinaryPath || "（等待连接后自动探测）";
+    const dataDir = state.dataDir || "（插件独立数据目录）";
+    el.settingsRuntimeMeta.innerHTML = [
+      `<div><strong>Codex 内核：</strong>${escapeHtml(binVer)} · ${escapeHtml(binPath)}</div>`,
+      `<div><strong>插件配置目录：</strong>${escapeHtml(dataDir)}</div>`,
+    ].join("");
+  }
+
+  if (el.settingsProjectList) {
+    const defaultsMap = state.projectPrefs?.projectDefaults || {};
+    const hidden = state.projectPrefs?.hiddenProjects || [];
+    const rows = [];
+
+    for (const [cwd, prefs] of Object.entries(defaultsMap)) {
+      if (!prefs || typeof prefs !== "object") continue;
+      const tags = [];
+      if (prefs.modeId) tags.push(`模式: ${MODE_META[prefs.modeId]?.label || prefs.modeId}`);
+      if (prefs.modelId) tags.push(`模型: ${prefs.modelId}`);
+      if (prefs.effort) tags.push(`推理: ${prefs.effort}`);
+      if (tags.length === 0) continue;
+      rows.push(`
+        <div class="settings-item-row">
+          <div class="settings-item-info" title="${escapeHtml(cwd)}">
+            <span class="settings-item-name">${escapeHtml(folderBaseName(cwd))}（项目偏好）</span>
+            <span class="settings-item-sub">${escapeHtml(tags.join(" · "))} · ${escapeHtml(cwd)}</span>
+          </div>
+          <button type="button" class="btn" data-clear-proj-default="${escapeHtml(cwd)}">清除</button>
+        </div>
+      `);
+    }
+
+    for (const cwd of hidden) {
+      rows.push(`
+        <div class="settings-item-row">
+          <div class="settings-item-info" title="${escapeHtml(cwd)}">
+            <span class="settings-item-name">${escapeHtml(folderBaseName(cwd))}（已从项目栏隐藏）</span>
+            <span class="settings-item-sub">${escapeHtml(cwd)}</span>
+          </div>
+          <button type="button" class="btn" data-unhide-proj="${escapeHtml(cwd)}">恢复显示</button>
+        </div>
+      `);
+    }
+
+    el.settingsProjectList.innerHTML =
+      rows.join("") || `<div class="hint">暂无单独保存的项目偏好或隐藏项目</div>`;
+  }
+}
+
+function populateSettingsForm() {
+  const gs = state.pluginSettings || {};
+  if (el.setDefaultMode) el.setDefaultMode.value = gs.defaultModeId || "agent";
+  if (el.setDefaultFastMode) el.setDefaultFastMode.checked = Boolean(gs.defaultFastMode);
+  if (el.setAutoHandoffDefault) el.setAutoHandoffDefault.checked = Boolean(gs.autoHandoffDefault);
+  if (el.setShowQuota) el.setShowQuota.checked = gs.showQuota !== false;
+  if (el.setBinaryOverride) el.setBinaryOverride.value = gs.codexBinaryOverride || "";
+
+  const { models, efforts } = getAllModelOptionsForSettings();
+  if (el.setDefaultModel) {
+    const opts = [{ value: "", name: "跟随 Codex 配置 (config.toml)" }, ...models];
+    if (gs.defaultModelId && !opts.some((o) => o.value === gs.defaultModelId)) {
+      opts.push({ value: gs.defaultModelId, name: gs.defaultModelId });
+    }
+    el.setDefaultModel.innerHTML = opts
+      .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.name || o.value)}</option>`)
+      .join("");
+    el.setDefaultModel.value = gs.defaultModelId || "";
+  }
+  if (el.setDefaultEffort) {
+    const fallbackEfforts =
+      efforts.length > 0
+        ? efforts
+        : [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra High" },
+          ];
+    const opts = [{ value: "", name: "跟随 Codex 配置" }, ...fallbackEfforts];
+    if (gs.defaultEffort && !opts.some((o) => o.value === gs.defaultEffort)) {
+      opts.push({ value: gs.defaultEffort, name: gs.defaultEffort });
+    }
+    el.setDefaultEffort.innerHTML = opts
+      .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.name || o.value)}</option>`)
+      .join("");
+    el.setDefaultEffort.value = gs.defaultEffort || "";
+  }
+
+  renderSettingsRuntimeAndProjects();
+}
+
+function closeSettingsModal() {
+  el.settingsModal?.classList.remove("open");
+}
+
+async function openSettingsModal() {
+  closePopover();
+  populateSettingsForm();
+  el.settingsModal?.classList.add("open");
+  if (!state.connected) return;
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_settings",
+      arguments: { action: "get" },
+    });
+    if (res?.structuredContent) {
+      applyServerSnapshot(res.structuredContent);
+      populateSettingsForm();
+    }
+  } catch (err) {
+    if (isToolNotFoundError(err)) {
+      state.backendNeedsReload = true;
+    }
+  }
 }
 
 function setConfigOpen(open) {
@@ -1688,6 +1874,9 @@ document.addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closePopover();
+    if (el.settingsModal?.classList.contains("open")) {
+      closeSettingsModal();
+    }
     if (state.editingSessionId) {
       state.editingSessionId = null;
       renderSidebar();
@@ -1959,6 +2148,137 @@ el.sidebarList.onclick = async (e) => {
 
 el.configToggleBtn.onclick = () => setConfigOpen(!el.configDrawer.classList.contains("open"));
 el.closeConfigBtn.onclick = () => setConfigOpen(false);
+if (el.settingsBtn) {
+  el.settingsBtn.onclick = () => openSettingsModal();
+}
+if (el.drawerSettingsBtn) {
+  el.drawerSettingsBtn.onclick = () => {
+    setConfigOpen(false);
+    void openSettingsModal();
+  };
+}
+if (el.settingsCloseBtn) el.settingsCloseBtn.onclick = closeSettingsModal;
+if (el.settingsCancelBtn) el.settingsCancelBtn.onclick = closeSettingsModal;
+if (el.settingsModal) {
+  el.settingsModal.onclick = (e) => {
+    if (e.target === el.settingsModal) closeSettingsModal();
+  };
+}
+if (el.settingsProjectList) {
+  el.settingsProjectList.onclick = async (e) => {
+    const clearBtn = e.target.closest("[data-clear-proj-default]");
+    if (clearBtn) {
+      const cwd = clearBtn.getAttribute("data-clear-proj-default");
+      try {
+        const res = await app.callServerTool({
+          name: "codex_app_manage_project",
+          arguments: { action: "clear_defaults", cwd },
+        });
+        if (res?.structuredContent?.projectPrefs) {
+          state.projectPrefs = res.structuredContent.projectPrefs;
+        }
+        applyProjectDefaults(state.selectedCwd || state.defaultCwd);
+        render();
+        showToast("已清除该项目独立偏好");
+      } catch (err) {
+        showToast(err?.message || "清除失败（若刚更新插件请先重载）");
+      }
+      return;
+    }
+
+    const unhideBtn = e.target.closest("[data-unhide-proj]");
+    if (unhideBtn) {
+      const cwd = unhideBtn.getAttribute("data-unhide-proj");
+      try {
+        const res = await app.callServerTool({
+          name: "codex_app_manage_project",
+          arguments: { action: "unhide", cwd },
+        });
+        if (res?.structuredContent?.projectPrefs) {
+          state.projectPrefs = res.structuredContent.projectPrefs;
+        }
+        render();
+        showToast("已恢复显示项目");
+      } catch (err) {
+        showToast(err?.message || "恢复失败（若刚更新插件请先重载）");
+      }
+    }
+  };
+}
+if (el.settingsSaveBtn) {
+  el.settingsSaveBtn.onclick = async () => {
+    if (!state.connected || state.savingSettings) return;
+    state.savingSettings = true;
+    el.settingsSaveBtn.disabled = true;
+    const payload = {
+      defaultModeId: el.setDefaultMode?.value || "agent",
+      defaultModelId: el.setDefaultModel?.value || "",
+      defaultEffort: el.setDefaultEffort?.value || "",
+      defaultFastMode: Boolean(el.setDefaultFastMode?.checked),
+      autoHandoffDefault: Boolean(el.setAutoHandoffDefault?.checked),
+      showQuota: el.setShowQuota ? Boolean(el.setShowQuota.checked) : true,
+      codexBinaryOverride: el.setBinaryOverride?.value.trim() || "",
+    };
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_settings",
+        arguments: { action: "update", settings: payload, reconnectIfNeeded: true },
+      });
+      if (res?.structuredContent) {
+        applyServerSnapshot(res.structuredContent);
+      }
+      state.autoHandoff = Boolean(state.pluginSettings.autoHandoffDefault);
+      applyProjectDefaults(state.selectedCwd || state.defaultCwd);
+      render();
+      closeSettingsModal();
+      showToast(
+        res?.structuredContent?.reconnected
+          ? "已保存设置并重连 Codex 内核"
+          : "已保存插件独立设置",
+      );
+    } catch (err) {
+      if (isToolNotFoundError(err)) {
+        state.backendNeedsReload = true;
+        showToast("后台服务尚未更新，请在插件管理中重载 codex-bridge");
+      } else {
+        showToast(err?.message || "保存设置失败");
+      }
+    } finally {
+      state.savingSettings = false;
+      el.settingsSaveBtn.disabled = false;
+    }
+  };
+}
+if (el.settingsResetBtn) {
+  el.settingsResetBtn.onclick = async () => {
+    if (!state.connected || state.savingSettings) return;
+    state.savingSettings = true;
+    el.settingsResetBtn.disabled = true;
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_settings",
+        arguments: { action: "reset", reconnectIfNeeded: true },
+      });
+      if (res?.structuredContent) {
+        applyServerSnapshot(res.structuredContent);
+      }
+      state.autoHandoff = Boolean(state.pluginSettings.autoHandoffDefault);
+      applyProjectDefaults(state.selectedCwd || state.defaultCwd);
+      populateSettingsForm();
+      render();
+      showToast("已恢复插件默认设置");
+    } catch (err) {
+      if (isToolNotFoundError(err)) {
+        showToast("后台服务尚未更新，请在插件管理中重载 codex-bridge");
+      } else {
+        showToast(err?.message || "恢复默认失败");
+      }
+    } finally {
+      state.savingSettings = false;
+      el.settingsResetBtn.disabled = false;
+    }
+  };
+}
 
 el.renameApplyBtn.onclick = async () => {
   if (!state.activeSessionId) return;

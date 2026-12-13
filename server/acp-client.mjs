@@ -457,9 +457,16 @@ function compareSemverTuple(a, b) {
 }
 
 /**
- * 扫描本机可用的 codex 可执行文件（包含 codex-acp 内置、全局 npm、Codex 桌面端与 WindowsApps 商店版），优先选用最高版本。
+ * 扫描本机可用的 codex 可执行文件（支持插件配置覆盖，其次扫描 Codex 桌面端、商店版与全局 CLI），优先选用最高版本。
  */
-export function resolveCodexBinaryPath() {
+export function resolveCodexBinaryPath(overridePath = "") {
+  const custom = typeof overridePath === "string" ? overridePath.trim() : "";
+  if (custom) {
+    const resolvedCustom = path.resolve(custom);
+    if (fs.existsSync(resolvedCustom)) {
+      return resolvedCustom;
+    }
+  }
   if (process.env.CODEX_PATH) return process.env.CODEX_PATH;
   if (process.platform !== "win32") return undefined;
 
@@ -663,6 +670,37 @@ export function buildTurnSummary(session, turnStartIndex = 0) {
   };
 }
 
+export const DEFAULT_PLUGIN_SETTINGS = {
+  defaultModeId: "agent",
+  defaultModelId: "",
+  defaultEffort: "",
+  defaultFastMode: false,
+  autoHandoffDefault: false,
+  showQuota: true,
+  codexBinaryOverride: "",
+};
+
+/**
+ * 规范化插件独立设置，确保字段类型安全并补全默认值。
+ */
+export function normalizePluginSettings(raw = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const mode =
+    typeof src.defaultModeId === "string" && src.defaultModeId.trim()
+      ? src.defaultModeId.trim()
+      : DEFAULT_PLUGIN_SETTINGS.defaultModeId;
+  return {
+    defaultModeId: mode,
+    defaultModelId: typeof src.defaultModelId === "string" ? src.defaultModelId.trim() : "",
+    defaultEffort: typeof src.defaultEffort === "string" ? src.defaultEffort.trim() : "",
+    defaultFastMode: src.defaultFastMode === true,
+    autoHandoffDefault: src.autoHandoffDefault === true,
+    showQuota: src.showQuota !== false,
+    codexBinaryOverride:
+      typeof src.codexBinaryOverride === "string" ? src.codexBinaryOverride.trim() : "",
+  };
+}
+
 export class CodexAcpBridge {
   /**
    * @param {object} options
@@ -692,6 +730,7 @@ export class CodexAcpBridge {
       collapsedProjects: [],
       projectDefaults: {},
     };
+    this.pluginSettings = normalizePluginSettings(options.pluginSettings);
     /** @type {Map<string, { sessionId: string, resolve: Function, reject: Function }>} */
     this.permissionWaiters = new Map();
     /** @type {Map<string, Set<Function>>} 当权限入队或回合结束时通知正在等待的 prompt */
@@ -839,6 +878,65 @@ export class CodexAcpBridge {
     } catch {
       // 尚无选项缓存时由 session/options 实时拉取
     }
+
+    const settingsPath = path.join(this.dataDir, "settings.json");
+    try {
+      const rawSettings = await fsp.readFile(settingsPath, "utf-8");
+      const parsedSettings = JSON.parse(rawSettings);
+      this.pluginSettings = normalizePluginSettings(parsedSettings);
+    } catch {
+      // 尚无独立设置文件时沿用默认配置
+    }
+  }
+
+  /**
+   * 获取当前插件独立持久化设置的副本。
+   */
+  getPluginSettings() {
+    return { ...this.pluginSettings };
+  }
+
+  /**
+   * 持久化插件独立配置到 settings.json（不触碰 ~/.codex/config.toml）。
+   */
+  async savePluginSettings() {
+    if (!this.dataDir) return;
+    try {
+      await fsp.mkdir(this.dataDir, { recursive: true });
+      await fsp.writeFile(
+        path.join(this.dataDir, "settings.json"),
+        JSON.stringify(this.pluginSettings, null, 2),
+        "utf-8",
+      );
+    } catch {
+      // 忽略写入失败
+    }
+  }
+
+  /**
+   * 更新或重置插件独立配置，并在指定自定义内核路径时校验文件是否存在。
+   */
+  async updatePluginSettings(patch = {}, { reset = false } = {}) {
+    await this.loadPersistedIndex();
+    const prev = this.getPluginSettings();
+    const next = reset
+      ? normalizePluginSettings({})
+      : normalizePluginSettings({ ...prev, ...(patch && typeof patch === "object" ? patch : {}) });
+
+    if (next.codexBinaryOverride) {
+      const resolved = path.resolve(next.codexBinaryOverride);
+      if (!fs.existsSync(resolved)) {
+        throw new Error(`指定的 Codex 内核路径不存在：${resolved}`);
+      }
+      next.codexBinaryOverride = resolved;
+    }
+
+    this.pluginSettings = next;
+    await this.savePluginSettings();
+    return {
+      pluginSettings: this.getPluginSettings(),
+      needsReconnect: prev.codexBinaryOverride !== next.codexBinaryOverride,
+    };
   }
 
   /**
@@ -979,6 +1077,8 @@ export class CodexAcpBridge {
       authStale: this.authStale,
       codexBinaryVersion: this.codexBinaryVersion,
       codexBinaryPath: this.codexBinaryPath,
+      dataDir: this.dataDir || null,
+      pluginSettings: this.getPluginSettings(),
       rateLimits: this.rateLimits ? structuredClone(this.rateLimits) : null,
       rateLimitsLoading: Boolean(this.rateLimitsLoading),
     };
@@ -1006,7 +1106,8 @@ export class CodexAcpBridge {
           const conn = await this.ensureConnected();
           raw = await conn.agent.request("account/rateLimits/read", {}).catch(() => null);
         } else {
-          const exePath = this.codexBinaryPath || resolveCodexBinaryPath();
+          const exePath =
+            this.codexBinaryPath || resolveCodexBinaryPath(this.pluginSettings?.codexBinaryOverride);
           if (exePath) {
             this.codexBinaryPath = exePath;
           }
@@ -1137,7 +1238,7 @@ export class CodexAcpBridge {
       cleanup = created.dispose || null;
     } else {
       const launch = resolveCodexAcpLaunch();
-      const codexPath = resolveCodexBinaryPath();
+      const codexPath = resolveCodexBinaryPath(this.pluginSettings?.codexBinaryOverride);
       this.codexBinaryPath = codexPath || null;
       this.codexBinaryVersion = codexPath ? formatCodexVersion(readCodexBinaryVersion(codexPath)) : null;
       this.connectedAuthFingerprint = this._readCurrentDiskAuthState()?.fingerprint ?? null;
@@ -1147,8 +1248,9 @@ export class CodexAcpBridge {
         env: {
           ...process.env,
           ...(codexPath ? { CODEX_PATH: codexPath } : {}),
-          // 默认采用自动审查模式（agent）降低日常打断，同时允许按项目偏好或会话内随时切换
-          INITIAL_AGENT_MODE: process.env.INITIAL_AGENT_MODE || "agent",
+          // 优先使用外部环境变量，其次读取插件全局设置中的默认模式（默认 agent）
+          INITIAL_AGENT_MODE:
+            process.env.INITIAL_AGENT_MODE || this.pluginSettings?.defaultModeId || "agent",
         },
         windowsHide: true,
       });
@@ -1677,10 +1779,11 @@ export class CodexAcpBridge {
     effort,
     modelFromDefaults = false,
     effortFromDefaults = false,
-    fastMode = false,
+    fastMode,
     worktree = null,
     createdBy = "user",
   } = {}) {
+    await this.loadPersistedIndex();
     await this._ensureFreshConnectionForAuthChange();
     const conn = await this.ensureConnected();
     const resolvedCwd = normalizeWorkspacePath(cwd || this.defaultCwd);
@@ -1710,50 +1813,66 @@ export class CodexAcpBridge {
     });
     this._syncModeModelFromConfigOptions(record);
 
-    if (modeId) {
-      await this.setConfig({ sessionId: record.sessionId, modeId });
+    const effectiveMode = modeId || this.pluginSettings?.defaultModeId;
+    if (effectiveMode) {
+      const availableModes = Array.isArray(record.modes?.availableModes)
+        ? record.modes.availableModes
+        : [];
+      const modeSupported =
+        Boolean(modeId) ||
+        availableModes.length === 0 ||
+        availableModes.some((m) => m.id === effectiveMode);
+      if (modeSupported && record.modes?.currentModeId !== effectiveMode) {
+        await this.setConfig({ sessionId: record.sessionId, modeId: effectiveMode });
+      }
     }
-    if (modelId) {
+    const effectiveModelId = modelId || this.pluginSettings?.defaultModelId || "";
+    const modelIsFromGlobal = !modelId && Boolean(this.pluginSettings?.defaultModelId);
+    if (effectiveModelId) {
       const availableModels = extractConfigOptionValues(record.configOptions, "model");
-      const canFallbackModel = modelFromDefaults && availableModels.length > 0;
-      const modelSupported = availableModels.length === 0 || availableModels.includes(modelId);
+      const canFallbackModel = (modelFromDefaults || modelIsFromGlobal) && availableModels.length > 0;
+      const modelSupported = availableModels.length === 0 || availableModels.includes(effectiveModelId);
 
-      if (!modelSupported && modelFromDefaults) {
-        await this._clearStaleProjectDefault(resolvedCwd, "modelId");
+      if (!modelSupported && (modelFromDefaults || modelIsFromGlobal)) {
+        if (modelFromDefaults) await this._clearStaleProjectDefault(resolvedCwd, "modelId");
       } else {
         try {
-          await this.setConfig({ sessionId: record.sessionId, configId: "model", value: modelId });
+          await this.setConfig({ sessionId: record.sessionId, configId: "model", value: effectiveModelId });
         } catch (err) {
-          if (!canFallbackModel && !modelFromDefaults) {
+          if (!canFallbackModel && !modelFromDefaults && !modelIsFromGlobal) {
             throw err;
           }
-          await this._clearStaleProjectDefault(resolvedCwd, "modelId");
+          if (modelFromDefaults) await this._clearStaleProjectDefault(resolvedCwd, "modelId");
         }
       }
     }
-    if (effort) {
+    const effectiveEffort = effort || this.pluginSettings?.defaultEffort || "";
+    const effortIsFromGlobal = !effort && Boolean(this.pluginSettings?.defaultEffort);
+    if (effectiveEffort) {
       const availableEfforts = extractConfigOptionValues(record.configOptions, "reasoning_effort");
-      const effortSupported = availableEfforts.length === 0 || availableEfforts.includes(effort);
-      if (!effortSupported && effortFromDefaults) {
-        await this._clearStaleProjectDefault(resolvedCwd, "effort");
+      const effortSupported = availableEfforts.length === 0 || availableEfforts.includes(effectiveEffort);
+      if (!effortSupported && (effortFromDefaults || effortIsFromGlobal)) {
+        if (effortFromDefaults) await this._clearStaleProjectDefault(resolvedCwd, "effort");
       } else {
         try {
           await this.setConfig({
             sessionId: record.sessionId,
             configId: "reasoning_effort",
-            value: effort,
+            value: effectiveEffort,
           });
         } catch (err) {
-          if (!effortFromDefaults) {
+          if (!effortFromDefaults && !effortIsFromGlobal) {
             throw err;
           }
-          await this._clearStaleProjectDefault(resolvedCwd, "effort");
+          if (effortFromDefaults) await this._clearStaleProjectDefault(resolvedCwd, "effort");
         }
       }
     }
 
-    // 即使全局 Codex 配置开启了 service_tier=priority，插件新建会话仍默认关闭 Fast mode
-    if (fastMode !== true && Array.isArray(record.configOptions)) {
+    // 即使全局 Codex 配置开启了 service_tier=priority，插件仍按 defaultFastMode 设置决定是否关闭 Fast mode
+    const effectiveFastMode =
+      fastMode !== undefined ? fastMode === true : this.pluginSettings?.defaultFastMode === true;
+    if (effectiveFastMode !== true && Array.isArray(record.configOptions)) {
       const fastOpt = record.configOptions.find(
         (opt) => opt.id === "fast-mode" || opt.category === "speed",
       );
@@ -1910,6 +2029,15 @@ export class CodexAcpBridge {
         );
       } else {
         this.projectPrefs.collapsedProjects.push(normalized);
+      }
+    } else if (action === "unhide") {
+      this.projectPrefs.hiddenProjects = this.projectPrefs.hiddenProjects.filter((p) => !eq(p, normalized));
+    } else if (action === "clear_defaults") {
+      const map = this.projectPrefs.projectDefaults || {};
+      for (const k of Object.keys(map)) {
+        if (eq(normalizeWorkspacePath(k), normalized)) {
+          delete map[k];
+        }
       }
     } else if (action === "set_defaults" && defaults && typeof defaults === "object") {
       this.projectPrefs.projectDefaults[normalized] = {

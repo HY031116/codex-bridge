@@ -224,6 +224,24 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
       assert.equal(limits.structuredContent.rateLimits?.primary?.leftPercent, 92);
       assert.equal(limits.structuredContent.rateLimits?.secondary?.leftPercent, 88);
       assert.equal(limits.structuredContent.rateLimits?.planType, "plus");
+
+      const settingsUpdate = await client.callTool({
+        name: "codex_app_settings",
+        arguments: {
+          action: "update",
+          settings: { defaultModeId: "read-only", autoHandoffDefault: true, showQuota: false },
+        },
+      });
+      assert.equal(settingsUpdate.structuredContent.pluginSettings.defaultModeId, "read-only");
+      assert.equal(settingsUpdate.structuredContent.pluginSettings.autoHandoffDefault, true);
+      assert.equal(settingsUpdate.structuredContent.pluginSettings.showQuota, false);
+
+      const settingsReset = await client.callTool({
+        name: "codex_app_settings",
+        arguments: { action: "reset" },
+      });
+      assert.equal(settingsReset.structuredContent.pluginSettings.defaultModeId, "agent");
+      assert.equal(settingsReset.structuredContent.pluginSettings.showQuota, true);
     } finally {
       await bridge.close();
       await client.close();
