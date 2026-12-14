@@ -397,6 +397,10 @@
         color: var(--fg-1);
         border-color: var(--ring);
       }
+      .header-quota-pill.loading {
+        opacity: 0.65;
+        cursor: progress;
+      }
       .header-quota-pill.warn {
         color: var(--warn);
         border-color: rgba(251, 191, 36, 0.35);
@@ -1068,6 +1072,52 @@
         border: 1px solid var(--border-1);
         object-fit: cover;
         display: block;
+        cursor: zoom-in;
+        transition: transform 0.14s ease, border-color 0.14s ease;
+      }
+      .user-img-thumb:hover {
+        transform: scale(1.02);
+        border-color: var(--ring);
+      }
+      .lightbox-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.78);
+        backdrop-filter: blur(4px);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+        z-index: 95;
+        cursor: zoom-out;
+      }
+      .lightbox-backdrop.open {
+        display: flex;
+      }
+      .lightbox-img {
+        max-width: 94vw;
+        max-height: 88vh;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        box-shadow: var(--shadow-lg);
+        object-fit: contain;
+        cursor: default;
+      }
+      .lightbox-close {
+        position: fixed;
+        top: 14px;
+        right: 16px;
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        background: rgba(0, 0, 0, 0.6);
+        color: #fff;
+        font-size: 16px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
       }
 
       /* Codex 回复 */
@@ -1331,7 +1381,8 @@
         font-size: 11.5px;
         line-height: 1.5;
         color: var(--fg-2);
-        overflow-x: auto;
+        max-height: 360px;
+        overflow: auto;
         white-space: pre-wrap;
         word-break: break-word;
       }
@@ -2148,6 +2199,12 @@
 
         <div id="sideSearchWrap" class="side-input-bar">
           <input id="sideSearchInput" class="side-input" type="text" placeholder="筛选会话或项目..." />
+          <button id="sideSearchClearBtn" class="icon-btn" type="button" title="清空筛选" style="display:none;width:28px;height:29px;flex-shrink:0">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
         </div>
 
         <div id="addProjectWrap" class="side-input-bar">
@@ -2552,6 +2609,12 @@
             <button id="accountsDoneBtn" type="button" class="btn">关闭</button>
           </div>
         </div>
+      </div>
+
+      <!-- 图片放大预览层 -->
+      <div id="imageLightboxModal" class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="图片预览">
+        <button id="lightboxCloseBtn" type="button" class="lightbox-close" title="关闭预览">×</button>
+        <img id="lightboxImg" class="lightbox-img" alt="图片预览" />
       </div>
 
       <!-- 统一自定义磨砂弹出菜单 -->

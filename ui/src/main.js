@@ -46,6 +46,7 @@ const el = {
   searchToggleBtn: document.getElementById("searchToggleBtn"),
   sideSearchWrap: document.getElementById("sideSearchWrap"),
   sideSearchInput: document.getElementById("sideSearchInput"),
+  sideSearchClearBtn: document.getElementById("sideSearchClearBtn"),
   addProjectWrap: document.getElementById("addProjectWrap"),
   addProjectInput: document.getElementById("addProjectInput"),
   addProjectConfirmBtn: document.getElementById("addProjectConfirmBtn"),
@@ -146,6 +147,9 @@ const el = {
   stopBtn: document.getElementById("stopBtn"),
   sendBtn: document.getElementById("sendBtn"),
   popoverMenu: document.getElementById("popoverMenu"),
+  imageLightboxModal: document.getElementById("imageLightboxModal"),
+  lightboxImg: document.getElementById("lightboxImg"),
+  lightboxCloseBtn: document.getElementById("lightboxCloseBtn"),
   toast: document.getElementById("toast"),
 };
 
@@ -228,6 +232,8 @@ const state = {
   expandedProjectGroups: new Set(),
   handoverInFlight: false,
   autoHydratingSessionId: null,
+  loadingSessionId: null,
+  submittingPrompt: false,
   canMessageHost: false,
   canUpdateContext: false,
   canOpenLinks: false,
@@ -793,6 +799,7 @@ function applyServerSnapshot(payload, meta = null) {
       state.activeSessionId = payload.activeSessionId;
     }
     if (payload.session !== undefined) {
+      state.loadingSessionId = null;
       const s = payload.session;
       const sid = s?.sessionId;
       // 若用户在后台轮询期间已切换到其他会话，丢弃旧会话快照避免弹回
@@ -981,7 +988,11 @@ function renderSidebar() {
       ? `<span class="thread-watch-dot" title="主对话联动监听中"></span>`
       : "";
     const acctBadge = s.isOtherAccount
-      ? `<span class="thread-acct-badge" title="属于其他 Codex 账号（点击查看并可交给 Antigravity 接力继续）">跨账号</span>`
+      ? `<span class="thread-acct-badge" title="${escapeHtml(
+          s.accountEmail
+            ? `来自账号 ${s.accountEmail}（点击查看并可交给 Antigravity 接力继续）`
+            : "属于其他 Codex 账号（点击查看并可交给 Antigravity 接力继续）",
+        )}">跨账号</span>`
       : "";
     const spinning =
       s.status === "running" || s.status === "waiting_permission"
@@ -1177,9 +1188,11 @@ function renderHeaderAndControls() {
   if (el.slashBtn) el.slashBtn.disabled = isOtherAcct;
   el.promptInput.placeholder = isOtherAcct
     ? "该会话属于其他账号，请点击上方「交给 Antigravity 接力继续」"
-    : isRunning
-      ? "运行中，输入内容可直接向 Codex 插话"
-      : "和 Codex 一起工作，支持粘贴图片、输入 / 查看快捷命令";
+    : st === "waiting_permission"
+      ? "等待审批中，请先确认上方审批请求或输入补充说明…"
+      : isRunning
+        ? "运行中，输入内容可直接向 Codex 插话"
+        : "和 Codex 一起工作，支持粘贴图片、输入 / 查看快捷命令";
 
   // 严格按宿主能力显示/隐藏（如左侧全局视图没有关联对话，隐藏对话联动按钮）
   el.autoHandoffBtn.style.display = state.canMessageHost ? "inline-flex" : "none";
@@ -1367,20 +1380,27 @@ function renderSingleActivityItem(item, chevronSvg) {
           .join("")}</div>`
       : "";
 
+  const trimToolText = (raw) => {
+    const str = String(raw ?? "");
+    if (str.length <= 12000) return str;
+    return `${str.slice(0, 8000)}\n\n... [中间已省略 ${(str.length - 11000).toLocaleString()} 字以保持流畅] ...\n\n${str.slice(-3000)}`;
+  };
   const parts = [];
   if (item.rawInput) {
     parts.push(
       escapeHtml(
-        typeof item.rawInput === "string"
-          ? item.rawInput
-          : JSON.stringify(item.rawInput, null, 2),
+        trimToolText(
+          typeof item.rawInput === "string"
+            ? item.rawInput
+            : JSON.stringify(item.rawInput, null, 2),
+        ),
       ),
     );
   }
   for (const c of item.content || []) {
     if (c.type === "diff") parts.push(renderDiffText(c));
-    else if (c.type === "text") parts.push(escapeHtml(c.text));
-    else parts.push(escapeHtml(JSON.stringify(c)));
+    else if (c.type === "text") parts.push(escapeHtml(trimToolText(c.text)));
+    else parts.push(escapeHtml(trimToolText(JSON.stringify(c))));
   }
   const kindTag = TOOL_KIND_LABELS[item.toolKind] || "";
   const prefix = kindTag ? `[${kindTag}] ` : "";
@@ -1442,6 +1462,14 @@ function summarizeActivityGroup(groupItems) {
 }
 
 function renderTimeline() {
+  if (state.loadingSessionId && state.loadingSessionId === state.activeSessionId && state.session?.sessionId !== state.activeSessionId) {
+    const loadingSig = `loading:${state.loadingSessionId}`;
+    if (state.lastRenderedSignature !== loadingSig) {
+      state.lastRenderedSignature = loadingSig;
+      el.timeline.innerHTML = `<div class="empty-state"><div class="live-indicator" style="justify-content:center"><span class="thread-spinner"></span><span>正在加载会话记录…</span></div></div>`;
+    }
+    return;
+  }
   const s = state.session;
   const currentSid = s?.sessionId || null;
   const hasRealTimeline =
@@ -2049,7 +2077,8 @@ function renderQuotaDisplay() {
         const exhausted = rl.ordinaryUsageAllowed === false || Boolean(rl.spendControlReached);
         const minLeft = Math.min(...windows.map((w) => w.leftPercent));
         const levelCls = quotaLevelClass(minLeft, exhausted);
-        el.headerQuotaPill.className = `header-quota-pill ${levelCls}`.trim();
+        const loadingCls = state.rateLimitsLoading ? "loading" : "";
+        el.headerQuotaPill.className = `header-quota-pill ${levelCls} ${loadingCls}`.trim();
         el.headerQuotaPill.textContent = windows
           .map((w) => `${w.windowLabel} ${w.leftPercent}%`)
           .join(" · ");
@@ -2058,7 +2087,7 @@ function renderQuotaDisplay() {
             const fullReset = formatResetFull(w.resetsAtMs);
             return `${w.windowLabel}：剩余 ${w.leftPercent}%（已用 ${w.usedPercent}%）${fullReset ? ` · 重置 ${fullReset}` : ""}`;
           })
-          .join("\n") + "\n点击刷新额度";
+          .join("\n") + (state.rateLimitsLoading ? "\n正在刷新额度…" : "\n点击刷新额度");
         el.headerQuotaPill.style.display = "inline-flex";
       }
     }
@@ -2854,9 +2883,28 @@ document.addEventListener("click", (e) => {
   }
 });
 
+function closeImageLightbox() {
+  el.imageLightboxModal?.classList.remove("open");
+  if (el.lightboxImg) el.lightboxImg.src = "";
+}
+
+if (el.imageLightboxModal) {
+  el.imageLightboxModal.onclick = (e) => {
+    if (e.target === el.imageLightboxModal || e.target === el.lightboxCloseBtn) {
+      closeImageLightbox();
+    }
+  };
+}
+if (el.lightboxCloseBtn) {
+  el.lightboxCloseBtn.onclick = closeImageLightbox;
+}
+
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closePopover();
+    if (el.imageLightboxModal?.classList.contains("open")) {
+      closeImageLightbox();
+    }
     if (el.settingsModal?.classList.contains("open")) {
       closeSettingsModal();
     }
@@ -2888,8 +2936,32 @@ el.searchToggleBtn.onclick = () => {
 
 el.sideSearchInput.oninput = () => {
   state.filterText = el.sideSearchInput.value;
+  if (el.sideSearchClearBtn) {
+    el.sideSearchClearBtn.style.display = state.filterText ? "inline-flex" : "none";
+  }
   renderSidebar();
 };
+el.sideSearchInput.onkeydown = (e) => {
+  if (isImeComposing(e)) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    el.sideSearchInput.value = "";
+    state.filterText = "";
+    if (el.sideSearchClearBtn) el.sideSearchClearBtn.style.display = "none";
+    el.sideSearchWrap.classList.remove("open");
+    el.searchToggleBtn.classList.remove("active");
+    renderSidebar();
+  }
+};
+if (el.sideSearchClearBtn) {
+  el.sideSearchClearBtn.onclick = () => {
+    el.sideSearchInput.value = "";
+    state.filterText = "";
+    el.sideSearchClearBtn.style.display = "none";
+    renderSidebar();
+    el.sideSearchInput.focus();
+  };
+}
 
 async function submitAddProject() {
   const cwd = el.addProjectInput.value.trim();
@@ -3163,13 +3235,22 @@ el.sidebarList.onclick = async (e) => {
     state.draftingNew = false;
     state.optimisticUserText = null;
     state.activeSessionId = sessionId;
+    state.loadingSessionId = state.session?.sessionId === sessionId ? null : sessionId;
     state.runStartedAt = null;
     state.lastPermSignature = "";
     state.respondingPermissionId = null;
     state.lastRenderedSignature = "";
     closeMobileSidebar();
     renderSidebar();
-    await fetchSnapshot(sessionId, { hydrate: true });
+    renderTimeline();
+    try {
+      await fetchSnapshot(sessionId, { hydrate: true });
+    } finally {
+      if (state.loadingSessionId === sessionId) {
+        state.loadingSessionId = null;
+        renderTimeline();
+      }
+    }
   }
 };
 
@@ -3603,6 +3684,14 @@ if (el.settingsResetBtn) {
   };
 }
 
+el.titleInput.onkeydown = (e) => {
+  if (isImeComposing(e)) return;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    el.renameApplyBtn.click();
+  }
+};
+
 el.renameApplyBtn.onclick = async () => {
   if (!state.activeSessionId) return;
   const title = el.titleInput.value.trim();
@@ -3703,11 +3792,25 @@ el.timeline.onclick = async (e) => {
     return;
   }
 
+  const imgThumb = e.target.closest(".user-img-thumb");
+  if (imgThumb && el.imageLightboxModal && el.lightboxImg) {
+    const src = imgThumb.getAttribute("src");
+    if (src) {
+      el.lightboxImg.src = src;
+      el.imageLightboxModal.classList.add("open");
+    }
+    return;
+  }
+
   const retryBtn = e.target.closest("[data-retry-last]");
   if (retryBtn && state.session) {
     const lastUser = [...(state.session.timeline || [])].reverse().find((i) => i.kind === "user");
-    if (lastUser?.text) {
-      await submitPrompt(lastUser.text);
+    if (lastUser?.text || (Array.isArray(lastUser?.images) && lastUser.images.length > 0)) {
+      const retryImgs = (lastUser.images || []).map((img) => {
+        const m = String(img?.dataUrl || "").match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
+        return m ? { name: img.name || "retry.png", mimeType: m[1], data: m[2], dataUrl: img.dataUrl } : null;
+      }).filter(Boolean);
+      await submitPrompt(lastUser.text || "", retryImgs);
     }
     return;
   }
@@ -3983,15 +4086,21 @@ el.promptInput.oninput = () => {
   }
 };
 
-async function submitPrompt(overrideText) {
+async function submitPrompt(overrideText, overrideImages = null) {
+  if (state.submittingPrompt) return;
   const rawInputVal = typeof overrideText === "string" ? "" : el.promptInput.value;
   const text = (typeof overrideText === "string" ? overrideText : rawInputVal).trim();
-  const imgs = typeof overrideText === "string" ? [] : [...state.pendingImages];
+  const imgs = Array.isArray(overrideImages)
+    ? [...overrideImages]
+    : typeof overrideText === "string"
+      ? []
+      : [...state.pendingImages];
   if (!text && imgs.length === 0) return;
   if (!state.connected) {
     showToast("尚未连接到 MCP 宿主");
     return;
   }
+  state.submittingPrompt = true;
   closePopover();
   if (typeof overrideText !== "string") {
     el.promptInput.value = "";
@@ -4078,6 +4187,8 @@ async function submitPrompt(overrideText) {
     updateRunTimer();
     renderTimeline();
     showToast(err?.message || "发送失败");
+  } finally {
+    state.submittingPrompt = false;
   }
 }
 
