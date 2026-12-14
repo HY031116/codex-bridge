@@ -16,6 +16,9 @@ const TERMINAL_STATUSES = new Set(["completed", "waiting_permission", "error", "
  */
 function parseArgs(argv) {
   const sessions = [];
+  const turns = new Map();
+  let swarm;
+  let autoDelegateSec = 0;
   const skipPermissions = [];
   let dataDir = path.join(PLUGIN_ROOT, ".data");
   let turnId = "";
@@ -30,6 +33,20 @@ function parseArgs(argv) {
       dataDir = argv[++i];
     } else if (arg.startsWith("--data-dir=")) {
       dataDir = arg.slice("--data-dir=".length);
+    } else if (arg === "--auto-delegate-sec") {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n > 0) autoDelegateSec = n;
+    } else if (arg === "--swarm") {
+      const match = /^(swarm_[a-f0-9-]+)@(\d+)$/.exec(argv[++i]);
+      if (!match) throw Error("协作组游标无效");
+      swarm = { id: match[1], seq: Number(match[2]) };
+    } else if (arg === "--target" || arg.startsWith("--target=")) {
+      const pair = arg === "--target" ? argv[++i] : arg.slice(9);
+      const split = pair?.lastIndexOf("@") ?? -1;
+      if (split < 1 || split === pair.length - 1) throw Error("目标应为 sessionId@turnId");
+      const id = pair.slice(0, split);
+      sessions.push(id);
+      turns.set(id, pair.slice(split + 1));
     } else if (arg === "--session" && argv[i + 1]) {
       for (const s of argv[++i].split(",")) {
         if (s.trim()) sessions.push(s.trim());
@@ -70,6 +87,7 @@ function parseArgs(argv) {
 
   return {
     dataDir: path.resolve(dataDir),
+    swarm, turns, autoDelegateSec,
     sessions: Array.from(new Set(sessions)),
     skipPermissions: new Set(skipPermissions),
     turnId,
@@ -95,6 +113,11 @@ function readEvent(filePath) {
   }
 }
 
+// 监听者只能延长宽限期，不能提前委托或改变原审批策略。
+function notifyAt(p) {
+  return Math.max(p.delegateAt, (p.createdAt || 0) + opts.autoDelegateSec * 1000);
+}
+
 // 每条审批独立分类。旧事件没有实例标识时仍支持单次通知。
 function classify(evt, p, now) {
   const id = p.permissionId;
@@ -106,7 +129,7 @@ function classify(evt, p, now) {
     return "alreadyNotified";
   }
   if (p.holdAutoDelegate || !Number.isFinite(p.delegateAt) || !(p.delegateAfterMs > 0)) return "manual";
-  return p.delegateAt > now ? "gracePending" : "delegated";
+  return notifyAt(p) > now ? "gracePending" : "delegated";
 }
 
 function markerPath(id) {
@@ -139,8 +162,10 @@ function buildResumeWaitCommand(opts, permIds = []) {
     `node "${__filename}"`,
     `--data-dir "${normalizedDataDir}"`,
     `--merge-ms ${opts.mergeMs}`,
-    ...opts.sessions.map((s) => `--session "${s}"`),
+    ...opts.sessions.map((s) => opts.turns.has(s) ? `--target "${s}@${opts.turns.get(s)}"` : `--session "${s}"`),
   ];
+  if (opts.autoDelegateSec) parts.push("--auto-delegate-sec " + opts.autoDelegateSec);
+  if (opts.swarm) parts.push("--swarm " + opts.swarm.id + "@" + opts.swarm.seq);
   if (opts.sessions.length === 1 && opts.turnId) {
     parts.push(`--turn "${opts.turnId}"`);
   }
@@ -245,9 +270,10 @@ try {
 
 const targets = opts.sessions.map((sessionId) => ({
   sessionId,
+  expectedTurn: opts.turns.get(sessionId) || (opts.sessions.length === 1 ? opts.turnId : ""),
   filePath: path.join(eventsDir, toSafeEventFileName(sessionId)),
 }));
-const expectedTurn = targets.length === 1 ? opts.turnId : "";
+
 
 let finished = false;
 let watcher = null;
@@ -304,18 +330,21 @@ function check() {
   }
   const now = Date.now();
   const snapshots = targets.map((t) => {
-    const event = readEvent(t.filePath);
-    return { sessionId: t.sessionId, event: event?.sessionId === t.sessionId ? event : null };
+    let event = readEvent(t.filePath);
+    if (t.expectedTurn && event?.turnId !== t.expectedTurn) {
+      event = readEvent(path.join(eventsDir, toSafeEventFileName(t.sessionId + "@" + t.expectedTurn)));
+    }
+    return { sessionId: t.sessionId, event: event?.sessionId === t.sessionId && (!t.expectedTurn || event.turnId === t.expectedTurn) ? event : null };
   });
 
   // 窗口从首个到期项开始，后续事件不延长。到期重新读取，期间用户处理的请求不再委托。
   let nextGraceMs = Infinity;
   const ready = [];
   for (const { event } of snapshots) {
-    if (event?.status !== "waiting_permission" || (expectedTurn && event.turnId !== expectedTurn)) continue;
+    if (event?.status !== "waiting_permission") continue;
     for (const p of event.pendingPermissions || []) {
       const state = classify(event, p, now);
-      if (state === "gracePending") nextGraceMs = Math.min(nextGraceMs, p.delegateAt - now);
+      if (state === "gracePending") nextGraceMs = Math.min(nextGraceMs, notifyAt(p) - now);
       if (state === "delegated" || (state === "manual" && !p.holdAutoDelegate)) {
         ready.push(event);
         break;
@@ -334,13 +363,21 @@ function check() {
   mergeDeadline = 0;
 
   if (opts.mode === "any") {
-    const hit = snapshots.find((s) => isReadyEvent(s.event, expectedTurn));
+    const hit = snapshots.find((s) => isReadyEvent(s.event));
     if (hit) {
       finish([hit.event], false);
       return;
     }
+    if (opts.swarm) {
+      const { id, seq } = opts.swarm;
+      const meta = readEvent(path.join(opts.dataDir, "swarms", id, "swarm.json"));
+      if (meta?.swarmId === id && meta.seq > seq) {
+        finish([{ sessionId: id, status: "board_update", seq: meta.seq, title: "看板已更新，请查询增量消息" }]);
+        return;
+      }
+    }
   } else {
-    const allDone = snapshots.every((s) => isReadyEvent(s.event, expectedTurn));
+    const allDone = snapshots.every((s) => isReadyEvent(s.event));
     if (allDone) {
       finish(
         snapshots.map((s) => s.event),
@@ -374,7 +411,7 @@ if (!finished) {
     // 等待进程超时不等同于审批到期，连 JSON 输出也不得泄露未委托项。
     const fallback = targets.map((t) => {
       const evt = readEvent(t.filePath);
-      if (!evt || (expectedTurn && evt.turnId !== expectedTurn)) return { sessionId: t.sessionId, status: "unknown" };
+      if (evt?.sessionId !== t.sessionId || (t.expectedTurn && evt.turnId !== t.expectedTurn)) return { sessionId: t.sessionId, status: "unknown" };
       return { ...evt, pendingPermissions: [] };
     });
     finish(fallback, true);

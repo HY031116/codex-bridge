@@ -27,12 +27,9 @@ test("Git Worktree 隔离创建、状态差异检视与清理流程", async () =
   await fs.mkdir(repoDir, { recursive: true });
 
   try {
-    git(["init"], repoDir);
-    git(["config", "user.email", "test@example.com"], repoDir);
-    git(["config", "user.name", "Test User"], repoDir);
-    await fs.writeFile(path.join(repoDir, "README.md"), "# Init\n", "utf-8");
-    git(["add", "README.md"], repoDir);
-    git(["commit", "-m", "chore: initial commit"], repoDir);
+    // 复用已有历史，所有临时分支和工作树仅在测试目录创建。
+    git(["clone", "--local", "--shared", process.cwd(), "."], repoDir);
+    const original = await fs.readFile(path.join(repoDir, "README.md"), "utf8");
 
     // 两个未跟踪文件不能折叠成一个目录，也不能混入新工作树。
     const baseCommit = git(["rev-parse", "HEAD"], repoDir).trim();
@@ -55,7 +52,7 @@ test("Git Worktree 隔离创建、状态差异检视与清理流程", async () =
     // 在隔离 worktree 内修改文件，不应影响主仓库工作区
     await fs.writeFile(path.join(wt.worktreePath, "README.md"), "# Modified in worktree\n", "utf-8");
     const mainReadme = await fs.readFile(path.join(repoDir, "README.md"), "utf-8");
-    assert.equal(mainReadme, "# Init\n");
+    assert.equal(mainReadme, original);
 
     const status = await getWorktreeStatus(wt);
     assert.equal(status.exists, true);

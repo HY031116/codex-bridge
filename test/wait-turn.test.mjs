@@ -408,3 +408,42 @@ test("wait-turn.mjs 支持审批宽限期（未到期不打扰，到期自动输
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("多目标等待过滤各自旧回合，超时不返回旧内容", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wait-target-"));
+  t.after(() => fs.rm(dir, {recursive:true, force:true}));
+  for (const [id,turnId] of [["A","a"],["B","old"]]) await writeEvent(dir,id,{turnId,status:"completed"});
+  const args = ["--target","A@a","--target=B@b","--mode","all","--data-dir",dir,"--timeout","0.2","--json"];
+  const first = JSON.parse((await runWaitScript(args)).stdout);
+  assert.equal(first.timedOut,true);
+  assert.equal(first.events[1].status,"unknown");
+  await writeEvent(dir,"B",{turnId:"b",status:"completed"});
+  assert.equal(JSON.parse((await runWaitScript(args)).stdout).timedOut,false);
+});
+
+test("快速唤醒后仍可等待已归档的上个回合，任一模式也能响应看板消息", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(),"swarm-watch-"));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  await writeEvent(dir,"A",{turnId:"new",status:"running"});
+  await writeEvent(dir,"A@old",{sessionId:"A",turnId:"old",status:"completed"});
+  const args = ["--json","--data-dir",dir,"--timeout","0.3"];
+  const old = await runWaitScript([...args,"--target","A@old"]);
+  assert.equal(JSON.parse(old.stdout).events[0].status,"completed");
+  const base = path.join(dir,"swarms","swarm_abc");
+  await fs.mkdir(base,{recursive:true});
+  await fs.writeFile(path.join(base,"swarm.json"),JSON.stringify({swarmId:"swarm_abc",seq:3}));
+  const board = await runWaitScript([...args,"--target","A@new","--swarm","swarm_abc@2"]);
+  assert.equal(JSON.parse(board.stdout).events[0].status,"board_update");
+});
+
+test("等待者可以延后通知但不能提前原有审批委托期限", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(),"swarm-grace-"));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const p = {permissionId:"p",createdAt:Date.now()-500,delegateAfterMs:100,delegateAt:Date.now()-400};
+  await writeEvent(dir,"A",{turnId:"t",status:"waiting_permission",pendingPermissions:[p]});
+  const args = ["--target","A@t","--data-dir",dir,"--json","--timeout","0.3","--merge-ms","0"];
+  assert.equal(JSON.parse((await runWaitScript([...args,"--auto-delegate-sec","30"])).stdout).timedOut,true);
+  p.delegateAt = Date.now()+30000;
+  await writeEvent(dir,"A",{turnId:"t",status:"waiting_permission",pendingPermissions:[p]});
+  assert.equal(JSON.parse((await runWaitScript([...args,"--auto-delegate-sec","1"])).stdout).timedOut,true);
+});

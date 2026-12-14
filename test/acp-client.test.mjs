@@ -15,7 +15,7 @@ import { CodexAcpBridge } from "../server/acp-client.mjs";
 /**
  * 构建基于内存双向流（MessageChannel/TransformStream）的 mock ACP Agent。
  */
-function createInMemoryAcpHarness({ requirePermission = false } = {}) {
+function createInMemoryAcpHarness({ requirePermission = false, calls = [], rejectSubagents = false } = {}) {
   const clientToAgent = new TransformStream();
   const agentToClient = new TransformStream();
 
@@ -28,6 +28,10 @@ function createInMemoryAcpHarness({ requirePermission = false } = {}) {
     writable: clientToAgent.writable,
   };
 
+  function capture(params) {
+    calls.push(params);
+    if (rejectSubagents && params.clientCapabilities?.subagents) throw Error("不支持子会话");
+  }
   let steeredText = null;
   let lastPromptBlocks = null;
   let currentMode = "workspace-write";
@@ -35,13 +39,13 @@ function createInMemoryAcpHarness({ requirePermission = false } = {}) {
 
   const mockAgent = createAcpAgent({ name: "mock-codex-acp" });
 
-  mockAgent.onRequest(AGENT_METHODS.initialize, async () => ({
+  mockAgent.onRequest(AGENT_METHODS.initialize, async ({params}) => (capture(params), {
     protocolVersion: PROTOCOL_VERSION,
     agentInfo: { name: "mock-codex", version: "1.0.0" },
     agentCapabilities: {},
   }));
 
-  mockAgent.onRequest(AGENT_METHODS.session_new, async () => ({
+  mockAgent.onRequest(AGENT_METHODS.session_new, async ({params}) => (capture(params), {
     sessionId: "sess_mock_1",
     modes: {
       currentModeId: currentMode,
@@ -142,6 +146,7 @@ function createInMemoryAcpHarness({ requirePermission = false } = {}) {
   });
 
   mockAgent.onRequest("_session/steering", undefined, async (ctx) => {
+    capture(ctx.params);
     steeredText = ctx.params.prompt.map((b) => b.text).join("");
     return {};
   });
@@ -153,7 +158,7 @@ function createInMemoryAcpHarness({ requirePermission = false } = {}) {
   mockAgent.onRequest("_session/rename", undefined, async () => ({}));
   mockAgent.onRequest("_session/archive", undefined, async () => ({}));
   mockAgent.onRequest(AGENT_METHODS.session_delete, async () => ({}));
-  mockAgent.onRequest("session/fork", undefined, async () => ({
+  mockAgent.onRequest("session/fork", undefined, async ({params}) => (capture(params), {
     sessionId: "sess_mock_fork_1",
     modes: {
       currentModeId: currentMode,
@@ -168,6 +173,7 @@ function createInMemoryAcpHarness({ requirePermission = false } = {}) {
 
   mockAgent.onRequest(AGENT_METHODS.session_close, async () => ({}));
 
+  mockAgent.onRequest(AGENT_METHODS.session_resume, async ({params}) => (capture(params), {configOptions:[]}));
   const agentConn = mockAgent.connect(agentStream);
 
   return {
@@ -1182,4 +1188,63 @@ test("listSessions 发现远端会话时优先采用 rollout 原始归属账号�
     await fs.rm(dataDir, { recursive: true, force: true });
     await fs.rm(codexHome, { recursive: true, force: true });
   }
+});
+
+test("子会话协商降级、消息合并、恢复与分叉注入以及严格插话", async t => {
+  const bridge = new CodexAcpBridge({});
+  t.after(() => bridge.close());
+  const mcpServers = [{type:"http",name:"board",url:"http://127.0.0.1:1234",headers:[]}];
+  const calls = [];
+  const harness = createInMemoryAcpHarness({calls, rejectSubagents:true});
+  bridge.createStream = harness.createStream;
+  const {sessionId} = await bridge.startSession({mcpServers});
+  assert.deepEqual(calls[0].clientCapabilities.subagents,{});
+  assert.equal(calls[1].clientCapabilities.subagents,undefined);
+  assert.deepEqual(calls[2].mcpServers,mcpServers);
+  const update = value => bridge._handleSessionUpdate({sessionId,update:value});
+  update({sessionUpdate:"subagent_update",sessionId:"child",title:"分析"});
+  update({sessionUpdate:"session_message",messageId:"m",senderSessionId:"child"});
+  for (const text of ["一","二"]) update({sessionUpdate:"session_message_chunk",messageId:"m",content:{type:"text",text}});
+  const snap = await bridge.getSessionSnapshot(sessionId);
+  assert.equal(snap.subagents[0].sessionId,"child");
+  assert.equal(snap.timeline.at(-1).text,"一二");
+  await bridge.forkSession({sessionId,mcpServers});
+  assert.deepEqual(calls.at(-1).mcpServers,mcpServers);
+  const session = bridge.sessions.get(sessionId);
+  session.live = false;
+  await bridge.ensureLiveSession(sessionId);
+  assert.deepEqual(calls.at(-1).mcpServers,mcpServers);
+  session.activeTurn = {turnId:"t"};
+  await bridge.steerSession({sessionId,prompt:"继续",strictIdle:true});
+  assert.equal(calls.at(-1)._meta.steering.idleBehavior,"promptRequired");
+  session.activeTurn = null;
+});
+
+test("重连不关闭看板或遗失会话注入，最终关闭才释放端口", async t => {
+  const bridge = new CodexAcpBridge({createStream:()=>createInMemoryAcpHarness().createStream()});
+  t.after(()=>bridge.close());
+  const board = await bridge.boardMcpServer.issue("test","member");
+  const {sessionId} = await bridge.startSession({mcpServers:[board]});
+  await bridge.reconnect({refreshOptions:false});
+  assert.equal((await fetch(board.url)).status,401);
+  assert.equal(bridge.sessionServers.get(sessionId)[0].url,board.url);
+  await bridge.close();
+  await assert.rejects(fetch(board.url));
+});
+
+test("协作成员审批期间保持槽位并在批准后回到等待", async t => {
+  const {createStream} = createInMemoryAcpHarness({requirePermission:true});
+  const bridge = new CodexAcpBridge({createStream});
+  t.after(()=>bridge.close());
+  const m = bridge.swarmManager;
+  const {swarmId} = await m.create({goal:"检查",workers:[{name:"reviewer"}]});
+  const session = bridge.sessions.get("sess_mock_1");
+  for (let i=0; !session.pendingPermissions.length && i<50; i++) await new Promise(r=>setTimeout(r,10));
+  assert.equal((await m.get(swarmId)).workers[0].state,"waiting_permission");
+  const msg = await m.post(swarmId,{to:"reviewer",body:"等待"});
+  assert.equal(msg.delivery,"pending_approval");
+  const {promise} = session.activeTurn;
+  await bridge.respondPermission({permissionId:session.pendingPermissions[0].permissionId,optionId:"allow_once"});
+  await promise;
+  assert.equal((await m.get(swarmId)).workers[0].state,"waiting");
 });

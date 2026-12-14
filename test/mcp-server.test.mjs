@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
@@ -16,7 +17,7 @@ import {
 import { CodexAcpBridge } from "../server/acp-client.mjs";
 import { APP_URI, createCodexBridgeServer } from "../server/index.mjs";
 
-function createMockStreamFactory() {
+function createMockStreamFactory({starts,prompts,hold}={}) {
   return () => {
     const clientToAgent = new TransformStream();
     const agentToClient = new TransformStream();
@@ -57,7 +58,8 @@ function createMockStreamFactory() {
       ],
     }));
       let seq = 1;
-      mockAgent.onRequest(AGENT_METHODS.session_new, async () => {
+      mockAgent.onRequest(AGENT_METHODS.session_new, async ({params}) => {
+        starts?.push(params);
         const sid = seq === 1 ? "sess_mcp_1" : `sess_mcp_${seq}`;
         seq += 1;
         return {
@@ -79,6 +81,8 @@ function createMockStreamFactory() {
       });
     mockAgent.onRequest(AGENT_METHODS.session_set_mode, async () => ({}));
     mockAgent.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
+      prompts?.push(ctx.params);
+      if (hold && ctx.params.sessionId === "sess_mcp_1") await hold.promise;
       const promptText = ctx.params.prompt.map((b) => b.text).join("");
       await ctx.client.notify(CLIENT_METHODS.session_update, {
         sessionId: ctx.params.sessionId,
@@ -127,6 +131,8 @@ test("MCP Server 暴露侧边栏 UI 资源、入口元信息及完整会话工�
     const htmlRead = await client.readResource({ uri: APP_URI });
     assert.equal(htmlRead.contents[0].mimeType, "text/html;profile=mcp-app");
     assert.ok(htmlRead.contents[0].text.includes("<script type=\"module\">"));
+    assert.ok(htmlRead.contents[0].text.includes("swarmView"), "内置前端产物应包含 Swarm 看板容器");
+    assert.ok(htmlRead.contents[0].text.includes("codex_app_swarm"), "内置前端产物应集成 Swarm 聚合接口");
 
     const tools = await client.listTools();
     const openTool = tools.tools.find((t) => t.name === "codex_open_panel");
@@ -375,4 +381,88 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
   } finally {
     await fs.rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("三成员真实工作树和回环看板唤醒，主工具与面板均不暴露令牌", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),"swarm-loop-"));
+  const cwd = path.join(root,"repo");
+  const dataDir = path.join(root,"data");
+  const starts = [], prompts = [];
+  const hold = Promise.withResolvers();
+  const createStream = createMockStreamFactory({starts,prompts,hold});
+  const bridge = new CodexAcpBridge({defaultCwd:cwd,dataDir,createStream});
+  const {server} = createCodexBridgeServer({bridge,defaultCwd:cwd});
+  const client = new Client({name:"host",version:"1"});
+  const board = new Client({name:"reviewer",version:"1"});
+  t.after(async () => {
+    hold.resolve();
+    await board.close();
+    await client.close();
+    await server.close();
+    await bridge.close();
+    await fs.rm(root,{recursive:true,force:true,maxRetries:5});
+  });
+  execFileSync("git",["clone","--local","--shared",process.cwd(),cwd],{windowsHide:true,stdio:"ignore"});
+  const [a,b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a),client.connect(b)]);
+  const tools = (await client.listTools()).tools;
+  assert.deepEqual(tools.find(x=>x.name==="codex_app_swarm")?._meta.ui.visibility,["app"]);
+  const call = async (name,args={}) => {
+    const r = await client.callTool({name:"codex_"+name,arguments:args});
+    assert.ok(!r.isError,r.content[0].text);
+    for (const p of starts) assert.ok(!JSON.stringify(r).includes(p.mcpServers[0].headers[0].value));
+    return r.structuredContent;
+  };
+  const {swarmId} = await call("swarm_create",{goal:"隔离审核",cwd,workers:[
+    {name:"reviewer",workspace:"inherit"},
+    {name:"builder",workspace:"branch",tasks:["甲","乙"]},
+  ]});
+  assert.ok(swarmId);
+  const app = (action,args={})=>call("app_swarm",{swarmId,action,...args});
+  const get = async () => (await app("get")).swarm;
+  assert.equal(starts.length,3);
+  const view = await get();
+  assert.deepEqual(view.workers.map(w=>w.name),["reviewer","builder-1","builder-2"]);
+  assert.equal(view.tasks.length,3);
+  assert.deepEqual(view.pendingPermissions,[]);
+  assert.equal(starts[0].cwd,cwd);
+  assert.notEqual(starts[1].cwd,starts[2].cwd);
+  await fs.writeFile(path.join(starts[1].cwd,"only.txt"),"隔离");
+  for (const i of [0,2]) await assert.rejects(fs.access(path.join(starts[i].cwd,"only.txt")));
+  const {url,headers} = starts[0].mcpServers[0];
+  await board.connect(new StreamableHTTPClientTransport(new URL(url),{requestInit:{headers:{"x-swarm-token":headers[0].value}}}));
+  const wait = await call("swarm_wait",{swarmId,mode:"any",timeoutSec:2,autoDelegateSec:15});
+  assert.match(wait.waitCommand,/--auto-delegate-sec 15/);
+  assert.match(wait.waitCommand,/--target .*sess_mcp_1@turn_/);
+  const before = await get();
+  assert.equal(before.workers[1].state,"waiting");
+  const result = await board.callTool({name:"board_post",arguments:{to:"@builder-1",body:"请复核"}});
+  assert.ok(!result.isError,result.content[0].text);
+  const delta = await call("swarm_snapshot",{swarmId,sinceSeq:before.seq});
+  assert.ok(delta.board.every(m=>m.seq>before.seq));
+  assert.ok(delta.board.some(m=>m.from==="reviewer" && m.body==="请复核"));
+  assert.equal(prompts.filter(p=>p.sessionId==="sess_mcp_2").length,2);
+  assert.match(prompts.at(-1).prompt[0].text,/请复核/);
+  assert.equal((await call("app_snapshot")).swarms[0].swarmId,swarmId);
+  assert.equal((await app("list")).swarms.length,1);
+  await app("post",{to:"all",body:"检查"});
+  await call("swarm_post",{swarmId,to:"all",body:"收尾"});
+  await call("swarm_spawn",{swarmId,workers:[{name:"helper"}]});
+  await call("swarm_stop",{swarmId,workerName:"helper"});
+  hold.resolve();
+  await bridge.sessions.get("sess_mcp_1").activeTurn?.promise;
+  const final = await call("swarm_finish",{swarmId});
+  assert.equal(final.status,"completed");
+  assert.match(final.card,/^RESULT .*\nCHANGES .*\nVERIFY .*\nRISKS .*\nNEXT /);
+  assert.equal(final.worktreeDiffs.length,2);
+  assert.match((await get()).worktreeDiffs[0].statusShort,/only.txt/);
+  await app("cleanup_worktree",{workerName:"builder-2"});
+  await assert.rejects(fs.access(starts[2].cwd));
+  const other = await call("swarm_create",{goal:"停止",cwd,workers:[{name:"checker"}]});
+  const stop = await app("stop_worker",{swarmId:other.swarmId,workerName:"checker"});
+  assert.equal(stop.swarm.workers[0].state,"killed");
+  assert.equal((await app("stop_swarm",{swarmId:other.swarmId})).swarm.status,"stopped");
+  assert.equal((await app("finish",{swarmId:other.swarmId})).swarm.status,"completed");
+  await bridge.close();
+  await assert.rejects(fetch(url));
 });

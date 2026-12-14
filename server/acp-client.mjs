@@ -15,6 +15,9 @@ import {
 } from "@agentclientprotocol/sdk";
 import { compactHandover } from "./turn-card.mjs";
 import { hostPolicy, PermissionPolicy } from "./permission-policy.mjs";
+import { SwarmManager } from "./swarm-manager.mjs";
+import { SwarmBoardMcpServer } from "./swarm-board-mcp.mjs";
+import { createIsolatedWorktree } from "./worktree.mjs";
 import { AccountManager } from "./account-manager.mjs";
 
 /**
@@ -1024,6 +1027,7 @@ export class CodexAcpBridge {
 
     /** @type {Map<string, any>} 按 sessionId 存储共享会话状态 */
     this.sessions = new Map();
+    this.sessionServers = new Map();
     /** @type {Map<string, any>} 磁盘加载的历史会话元数据 */
     this.persistedIndex = new Map();
     /** @type {{ pinnedProjects: string[], hiddenProjects: string[], collapsedProjects: string[], projectDefaults: Record<string, any> }} */
@@ -1067,6 +1071,15 @@ export class CodexAcpBridge {
     this.rateLimitsTtlMs = options.rateLimitsTtlMs ?? 45_000;
     this.reconnectPromise = null;
     this._eventWriteTails = new Map();
+    this.swarmManager = new SwarmManager({
+      dataDir: this.dataDir,
+      onWakeWorker: (s, w, text) => this._wakeWorker(s, w, text),
+      onSteerWorker: (_, w, prompt, expectedTurnId) => this.steerSession({
+        sessionId: w.sessionId, prompt, expectedTurnId, strictIdle: true, author: "model",
+      }),
+      onStopWorker: (_, w) => this.cancelTurn(w.sessionId),
+    });
+    this.boardMcpServer = new SwarmBoardMcpServer(this.swarmManager);
     this._rolloutMetaCache = null;
     this._rolloutMetaScannedAt = 0;
     this._rolloutMetaMissingIds = new Set();
@@ -1080,6 +1093,42 @@ export class CodexAcpBridge {
           ? options.ccSwitchDir
           : (this.createStream ? path.join(os.tmpdir(), "__nonexistent_cc_switch__") : null),
     });
+  }
+
+  async _wakeWorker(s, w, text) {
+    if (this.closing) throw Error("服务正在关闭");
+    const modeId = w.workspaceMode === "inherit" ? "read-only" : "workspace-write";
+    if (!w.sessionId) {
+      if (w.workspaceMode === "branch" && !w.worktree) {
+        if (!this.dataDir) throw Error("缺少工作树存储目录");
+        w.worktree = await createIsolatedWorktree({ repoDir: s.cwd, dataDir: this.dataDir, title: w.name });
+      }
+      if (this.closing) throw Error("服务正在关闭");
+      const options = {
+        cwd: w.worktree?.worktreePath || s.cwd, title: s.title + " @" + w.name,
+        worktree: w.worktree, mcpServers: [await this.boardMcpServer.issue(s.swarmId, w.name)],
+      };
+      if (w.forkFromSessionId) {
+        const fork = await this.forkSession({ ...options, sessionId: w.forkFromSessionId });
+        await this.setConfig({ sessionId: fork.sessionId, modeId });
+        if (w.modelId) await this.setConfig({ sessionId: fork.sessionId, configId: "model", value: w.modelId });
+        w.sessionId = fork.sessionId;
+      } else {
+        const session = await this.startSession({ ...options, modeId, modelId: w.modelId, createdBy: "model" });
+        w.sessionId = session.sessionId;
+      }
+    }
+    const live = await this.ensureLiveSession(w.sessionId);
+    if (live.activeTurn || live.modes?.currentModeId !== modeId) throw Error("会话忙或权限模式不符");
+    w.modelId ??= live.models?.currentModelId ?? null;
+    const prompt = [
+      "目标：" + s.goal, "你的身份：@" + w.name + "（" + w.role + "），工作区：" + modeId,
+      "成员：" + s.workers.map(worker => "@" + worker.name).join("、"),
+      "使用 swarm_board 的 board_read 查收消息，board_post 联系成员或 coordinator。",
+      "用 task_report 报告状态和证据。等待时调用 worker_wait 后结束本回合，不要轮询。",
+      text,
+    ].join("\n");
+    return this.sendPrompt({ sessionId: w.sessionId, prompt, wait: false, author: "model" });
   }
 
   /**
@@ -1143,6 +1192,13 @@ export class CodexAcpBridge {
     if (!session?.sessionId) return;
     // 内存模式也分配事件序号，审批创建序号保持不变，后续快照只推进会话游标。
     session.eventSeq = (session.eventSeq || 0) + 1;
+    const managed = this.sessionServers.has(session.sessionId);
+    // 派发本身也在调度队列内，回合通知只入队，避免循环等待。
+    if (managed && !this.closing) {
+      const turnId = extra.turnId ?? session.activeTurn?.turnId ?? session.lastTurnId;
+      void this.swarmManager.turn(session.sessionId, turnId, status, extra)
+        .catch(() => console.error("协作状态同步失败", session.sessionId));
+    }
     if (!this.dataDir) return;
     const eventsDir = path.join(this.dataDir, "events");
     const targetPath = path.join(eventsDir, toSafeEventFileName(session.sessionId));
@@ -1170,6 +1226,11 @@ export class CodexAcpBridge {
         await fsp.mkdir(eventsDir, { recursive: true });
         const tmpPath = `${targetPath}.${process.pid}.${++this.eventWriteSeq}.tmp`;
         const serialized = JSON.stringify(payload, null, 2);
+        // 新回合可能立即覆盖会话快照，保留精确等待所需的终态。
+        if (managed && isTerminal) {
+          const archive = toSafeEventFileName(session.sessionId + "@" + payload.turnId);
+          await fsp.writeFile(path.join(eventsDir, archive), serialized);
+        }
         await fsp.writeFile(tmpPath, serialized, "utf-8");
         try {
           await fsp.rename(tmpPath, targetPath);
@@ -1655,7 +1716,10 @@ export class CodexAcpBridge {
       return this.reconnectPromise;
     }
     this.reconnectPromise = (async () => {
-      await this.close();
+      // 刷新适配器不应销毁看板，也不能打断仍占用调度槽的成员。
+      if ([...this.sessionServers.keys()].some(id => this.sessions.get(id)?.activeTurn))
+        throw Error("请等待协作成员回合退出后重连");
+      await this._closeAcp();
       this._invalidateOptionsCache();
       this._invalidateRateLimitsCache();
       this.authStatus = null;
@@ -1690,6 +1754,7 @@ export class CodexAcpBridge {
    * 确保与 codex-acp 的连接已完成初始化。
    */
   async ensureConnected() {
+    if (this.closing) throw Error("连接已关闭");
     await this.loadPersistedIndex();
     if (this.connection && !this.connection.signal.aborted) {
       return this.connection;
@@ -1739,9 +1804,11 @@ export class CodexAcpBridge {
         if (stderrChunks.length > 30) stderrChunks.shift();
       });
       child.on("exit", (code, signal) => {
+        if (this.childProcess !== child) return;
         this._handleDisconnect(`codex-acp exited (code=${code}, signal=${signal}): ${stderrChunks.join("").slice(-400)}`);
       });
       child.on("error", (err) => {
+        if (this.childProcess !== child) return;
         this._handleDisconnect(`codex-acp spawn error: ${err.message}`);
       });
 
@@ -1786,7 +1853,7 @@ export class CodexAcpBridge {
       if (cleanup) cleanup();
     });
 
-    const initResp = await conn.agent.request(AGENT_METHODS.initialize, {
+    const initialize = (extra) => conn.agent.request(AGENT_METHODS.initialize, {
       protocolVersion: PROTOCOL_VERSION,
       clientInfo: {
         name: "codex-bridge",
@@ -1796,8 +1863,11 @@ export class CodexAcpBridge {
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        ...extra,
       },
     });
+    // 旧适配器可能拒绝不认识的客户端能力。
+    const initResp = await initialize({ subagents: {} }).catch(() => initialize({}));
 
     this.connection = conn;
     this.agentInfo = initResp.agentInfo ?? null;
@@ -1951,6 +2021,32 @@ export class CodexAcpBridge {
     session.updatedAt = Date.now();
 
     switch (update.sessionUpdate) {
+      case "subagent_update": {
+        session.subagents ??= [];
+        let child = session.subagents.find(c => c.sessionId === update.sessionId);
+        if (!child) session.subagents.push(child = {});
+        Object.assign(child, update);
+        session.timeline.push({ ...revision, kind: "subagent", id: `item_${++this.itemSeq}`,
+          text: child.title || child.sessionId, subagent: structuredClone(child), createdAt: Date.now() });
+        break;
+      }
+      case "session_message":
+      case "session_message_chunk": {
+        let item = session.timeline.find(i => i.kind === "session_message" && i.messageId === update.messageId);
+        if (!item) {
+          item = { kind: "session_message", messageId: update.messageId, id: `item_${++this.itemSeq}`,
+            text: "", createdAt: Date.now() };
+          session.timeline.push(item);
+        }
+        Object.assign(item, revision, { updatedAt: Date.now() });
+        if (update.sessionUpdate === "session_message_chunk") item.text += update.content?.text || "";
+        else {
+          item.senderSessionId = update.senderSessionId ?? item.senderSessionId;
+          item.recipientSessionId = update.recipientSessionId ?? item.recipientSessionId;
+          if (update.content?.length) item.text = update.content.map(b => b.text || "").join("");
+        }
+        break;
+      }
       case "agent_message_chunk": {
         if (update.content?.type === "text") {
           this._appendChunk(session, "assistant", update.content.text, revision);
@@ -2274,7 +2370,8 @@ export class CodexAcpBridge {
   /**
    * 确保指定会话已在当前 ACP 连接中激活（历史会话优先尝试 load 回放记录，已有内存记录时走 resume）。
    */
-  async ensureLiveSession(sessionId) {
+  async ensureLiveSession(sessionId, { mcpServers } = {}) {
+    if (mcpServers) this.sessionServers.set(sessionId, mcpServers);
     // 并发恢复共享同一个结果，禁止在原权限模式恢复之前开始新回合。
     if (this.restoringSessions.has(sessionId)) return this.restoringSessions.get(sessionId);
     const restoring = this._restoreSession(sessionId);
@@ -2287,6 +2384,7 @@ export class CodexAcpBridge {
   }
 
   async _restoreSession(sessionId) {
+    const mcpServers = this.sessionServers.get(sessionId) || [];
     const conn = await this.ensureConnected();
     const existing = this.sessions.get(sessionId);
     if (existing && existing.live) {
@@ -2352,13 +2450,13 @@ export class CodexAcpBridge {
         resp = await conn.agent.request(AGENT_METHODS.session_load, {
           sessionId,
           cwd,
-          mcpServers: [],
+          mcpServers,
         });
       } catch {
         resp = await conn.agent.request(AGENT_METHODS.session_resume, {
           sessionId,
           cwd,
-          mcpServers: [],
+          mcpServers,
         });
       }
       this._finalizeStreaming(record);
@@ -2391,7 +2489,7 @@ export class CodexAcpBridge {
       resp = await conn.agent.request(AGENT_METHODS.session_resume, {
         sessionId,
         cwd,
-        mcpServers: [],
+        mcpServers,
       });
     } catch {
       // 回退到 session_load 时会重放历史 session/update，先暂存旧时间线避免重复追加
@@ -2401,7 +2499,7 @@ export class CodexAcpBridge {
         resp = await conn.agent.request(AGENT_METHODS.session_load, {
           sessionId,
           cwd,
-          mcpServers: [],
+          mcpServers,
         });
         if (existing.timeline.length === 0 && prevTimeline.length > 0) {
           existing.timeline = prevTimeline;
@@ -2466,6 +2564,7 @@ export class CodexAcpBridge {
     modelFromDefaults = false,
     effortFromDefaults = false,
     fastMode,
+    mcpServers = [],
     worktree = null,
     createdBy = "user",
   } = {}) {
@@ -2475,8 +2574,9 @@ export class CodexAcpBridge {
     const resolvedCwd = normalizeWorkspacePath(cwd || this.defaultCwd);
     const resp = await conn.agent.request(AGENT_METHODS.session_new, {
       cwd: resolvedCwd,
-      mcpServers: [],
+      mcpServers,
     });
+    if (mcpServers.length) this.sessionServers.set(resp.sessionId, mcpServers);
 
     if (Array.isArray(resp.configOptions) && resp.configOptions.length > 0) {
       this.cachedConfigOptions = structuredClone(resp.configOptions);
@@ -2929,6 +3029,7 @@ export class CodexAcpBridge {
       isOtherAccount,
       rolloutPath: effectiveRolloutPath,
       live: session.live,
+      subagents: structuredClone(session.subagents || []),
       watchedByHost: watchedSet.has(session.sessionId),
       status: effectiveStatus,
       eventSeq: session.eventSeq,
@@ -3274,7 +3375,7 @@ export class CodexAcpBridge {
   /**
    * 在回合运行中途发送插话引导。
    */
-  async steerSession({ sessionId, prompt, images = [], author = "user", expectedTurnId }) {
+  async steerSession({ sessionId, prompt, images = [], author = "user", expectedTurnId, strictIdle = false }) {
     const cleanImages = normalizeImageAttachments(images);
     const hasText = Boolean(prompt && String(prompt).trim());
     if (!hasText && cleanImages.length === 0) {
@@ -3310,9 +3411,14 @@ export class CodexAcpBridge {
     };
     session.timeline.push(item);
     try {
-      await conn.agent.request("_session/steering", {
+      const reply = await conn.agent.request("_session/steering", {
         sessionId, prompt: buildPromptBlocks(prompt, cleanImages),
+        ...(strictIdle && { _meta: { steering: { idleBehavior: "promptRequired" } } }),
       });
+      if (reply?.outcome === "promptRequired") {
+        item.deliveryStatus = "failed";
+        return { sessionId, turnId, steered: false, status: "turn_already_finished" };
+      }
       item.deliveryStatus = "delivered";
       return { sessionId, turnId, steered: true, status: session.status };
     } catch (err) {
@@ -3425,18 +3531,20 @@ export class CodexAcpBridge {
   /**
    * 从现有会话分叉出新分支会话。
    */
-  async forkSession({ sessionId, cwd, title } = {}) {
+  async forkSession({ sessionId, cwd, title, worktree, mcpServers = [] } = {}) {
     const conn = await this.ensureConnected();
     const base = await this.ensureLiveSession(sessionId);
     const targetCwd = path.resolve(cwd || base.cwd || this.defaultCwd);
     const resp = await conn.agent.request("session/fork", {
       sessionId: base.sessionId,
       cwd: targetCwd,
-      mcpServers: [],
+      mcpServers,
     });
+    if (mcpServers.length) this.sessionServers.set(resp.sessionId, mcpServers);
     const record = this._createSessionRecord({
       sessionId: resp.sessionId,
       cwd: targetCwd,
+      worktree,
       title: title || `${base.title} (分支)`,
       createdBy: base.createdBy || "user",
       modes: resp.modes,
@@ -3725,6 +3833,14 @@ export class CodexAcpBridge {
    * 关闭 ACP 连接并释放子进程。
    */
   async close() {
+    this.closing = true;
+    await this.boardMcpServer.close();
+    await this._closeAcp();
+    await this.swarmManager.tail;
+    this.sessionServers.clear();
+  }
+
+  async _closeAcp() {
     this.accountManager?.cancelActiveLogin();
     for (const [, waiter] of this.permissionWaiters.entries()) {
       waiter.resolve({ outcome: { outcome: "cancelled" } });
