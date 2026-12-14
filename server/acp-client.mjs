@@ -1047,6 +1047,7 @@ export class CodexAcpBridge {
     this._eventWriteTails = new Map();
     this._rolloutMetaCache = null;
     this._rolloutMetaScannedAt = 0;
+    this._rolloutMetaMissingIds = new Set();
     this.accountManager = new AccountManager({
       dataDir: this.dataDir,
       getCodexHome: () => this.codexHome || (this.createStream ? null : resolveCodexHomeDir()),
@@ -1447,18 +1448,22 @@ export class CodexAcpBridge {
     if (!sessionId) return null;
     if (this.createStream && !this.codexHome) return null;
     const now = Date.now();
+    if (!forceScan && this._rolloutMetaMissingIds.has(sessionId) && now - this._rolloutMetaScannedAt <= 60_000) {
+      return null;
+    }
     if (
       forceScan ||
       !this._rolloutMetaCache ||
-      now - this._rolloutMetaScannedAt > 15_000 ||
-      !this._rolloutMetaCache.has(sessionId)
+      now - this._rolloutMetaScannedAt > 60_000 ||
+      (!this._rolloutMetaCache.has(sessionId) && !this._rolloutMetaMissingIds.has(sessionId))
     ) {
-      if (forceScan || !this._rolloutMetaCache || now - this._rolloutMetaScannedAt > 15_000) {
-        this._rolloutMetaCache = scanCodexRolloutMetaMap(this.codexHome || resolveCodexHomeDir());
-        this._rolloutMetaScannedAt = now;
-      }
+      this._rolloutMetaCache = scanCodexRolloutMetaMap(this.codexHome || resolveCodexHomeDir());
+      this._rolloutMetaScannedAt = now;
+      this._rolloutMetaMissingIds.clear();
     }
-    return this._rolloutMetaCache.get(sessionId) || null;
+    const found = this._rolloutMetaCache.get(sessionId) || null;
+    if (!found) this._rolloutMetaMissingIds.add(sessionId);
+    return found;
   }
 
   /**
@@ -2046,6 +2051,33 @@ export class CodexAcpBridge {
         session.models.currentModelId = opt.currentValue;
       }
     }
+  }
+
+  /**
+   * 为从磁盘或 session_load 恢复且缺少完整 configOptions 的会话补全下拉选项结构。
+   */
+  _buildFallbackConfigOptions(session, isOtherAccount = false) {
+    if (isOtherAccount) return [];
+    if (Array.isArray(session?.configOptions) && session.configOptions.length > 0) {
+      return structuredClone(session.configOptions);
+    }
+    if (!Array.isArray(this.cachedConfigOptions) || this.cachedConfigOptions.length === 0) {
+      return [];
+    }
+    const cloned = structuredClone(this.cachedConfigOptions);
+    const curMode = session?.modes?.currentModeId || session?.currentModeId || null;
+    const curModelRaw = session?.models?.currentModelId || session?.currentModelId || null;
+    for (const opt of cloned) {
+      if ((opt.id === "mode" || opt.category === "mode") && curMode) {
+        opt.currentValue = curMode;
+      }
+      if ((opt.id === "model" || opt.category === "model") && curModelRaw) {
+        const vals = extractConfigOptionValues([opt], "model");
+        const matched = vals.find((v) => v === curModelRaw || curModelRaw.startsWith(`${v}/`));
+        if (matched) opt.currentValue = matched;
+      }
+    }
+    return cloned;
   }
 
   async _handlePermissionRequest(params) {
@@ -2724,7 +2756,7 @@ export class CodexAcpBridge {
         status: rolloutCtx?.lastError ? "error" : "idle",
         modes: { currentModeId: persisted.currentModeId ?? null, availableModes: [] },
         models: { currentModelId: persisted.currentModelId ?? null, availableModels: [] },
-        configOptions: [],
+        configOptions: this._buildFallbackConfigOptions(persisted, isOtherAccount),
         timeline: previewTimeline,
         pendingPermissions: [],
         lastStopReason: null,
@@ -2786,7 +2818,7 @@ export class CodexAcpBridge {
       status: effectiveStatus,
       modes: structuredClone(session.modes),
       models: structuredClone(session.models),
-      configOptions: structuredClone(session.configOptions),
+      configOptions: this._buildFallbackConfigOptions(session, isOtherAccount),
       availableCommands: structuredClone(session.availableCommands || []),
       timeline: structuredClone(timeline),
       pendingPermissions,
@@ -3191,18 +3223,27 @@ export class CodexAcpBridge {
     if (!cleanTitle) {
       throw new Error("标题不能为空");
     }
-    const conn = await this.ensureConnected();
-    try {
-      await conn.agent.request("_session/rename", { sessionId, title: cleanTitle });
-    } catch {
-      await conn.agent.request("session/set_title", { sessionId, title: cleanTitle });
-    }
+    const persisted = this.persistedIndex.get(sessionId);
     const session = this.sessions.get(sessionId);
+    const isOtherAccount = this._isSessionOtherAccount(session || persisted);
+    if (!isOtherAccount) {
+      const conn = await this.ensureConnected();
+      try {
+        await conn.agent.request("_session/rename", { sessionId, title: cleanTitle });
+      } catch {
+        try {
+          await conn.agent.request("session/set_title", { sessionId, title: cleanTitle });
+        } catch {
+          if (!persisted && !session) {
+            throw new Error(`未找到会话: ${sessionId}`);
+          }
+        }
+      }
+    }
     if (session) {
       session.title = cleanTitle;
       session.updatedAt = Date.now();
     }
-    const persisted = this.persistedIndex.get(sessionId);
     if (persisted) {
       persisted.title = cleanTitle;
       persisted.updatedAt = Date.now();
@@ -3258,6 +3299,10 @@ export class CodexAcpBridge {
     }
     this.sessions.delete(sessionId);
     this.persistedIndex.delete(sessionId);
+    if (this.dataDir) {
+      const evPath = this.getTurnEventFilePath(sessionId);
+      if (evPath) void fsp.unlink(evPath).catch(() => {});
+    }
     if (this.activeSessionId === sessionId) {
       const next = Array.from(this.sessions.keys())[0] || Array.from(this.persistedIndex.keys())[0] || null;
       this.activeSessionId = next;

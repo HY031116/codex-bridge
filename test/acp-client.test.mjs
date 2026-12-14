@@ -1126,6 +1126,52 @@ test("listSessions 发现远端会话时优先采用 rollout 原始归属账号�
       const remoteRow = list.sessions.find((s) => s.sessionId === sessOtherId);
       assert.equal(remoteRow.accountId, "acct-owner-A");
       assert.equal(remoteRow.isOtherAccount, true);
+
+      // 验证跨账号会话支持本地安全重命名，且删除后同步清理磁盘事件文件
+      const evPath = bridge.getTurnEventFilePath(sessOtherId);
+      await fs.mkdir(path.dirname(evPath), { recursive: true });
+      await fs.writeFile(evPath, JSON.stringify({ sessionId: sessOtherId, status: "completed" }), "utf-8");
+
+      const renamed = await bridge.renameSession({ sessionId: sessOtherId, title: "重命名后的旧号会话" });
+      assert.equal(renamed.title, "重命名后的旧号会话");
+
+      // 当前账号缺失 configOptions 的持久化会话应自动用缓存选项补全
+      bridge.cachedConfigOptions = [
+        {
+          id: "mode",
+          category: "mode",
+          type: "select",
+          currentValue: "agent",
+          options: [{ value: "agent", name: "Auto review" }],
+        },
+        {
+          id: "model",
+          category: "model",
+          type: "select",
+          currentValue: "gpt-6.3-astra",
+          options: [{ value: "gpt-5.3-codex", name: "GPT-5.3 Codex" }],
+        },
+      ];
+      bridge.persistedIndex.set("sess_own_persisted", {
+        sessionId: "sess_own_persisted",
+        title: "本账号恢复会话",
+        cwd: process.cwd(),
+        accountId: "acct-current-B",
+        currentModeId: "agent",
+        currentModelId: "gpt-5.3-codex/high",
+      });
+      const restoredSnap = await bridge.getSessionSnapshot("sess_own_persisted", { hydrate: false });
+      assert.equal(restoredSnap.configOptions.find((o) => o.id === "model")?.currentValue, "gpt-5.3-codex");
+
+      await bridge.deleteSession(sessOtherId);
+      await new Promise((r) => setTimeout(r, 40));
+      let evExists = true;
+      try {
+        await fs.access(evPath);
+      } catch {
+        evExists = false;
+      }
+      assert.equal(evExists, false);
     } finally {
       await bridge.close();
     }

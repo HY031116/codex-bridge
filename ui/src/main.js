@@ -263,6 +263,10 @@ function showToast(msg) {
   }, 1900);
 }
 
+function isImeComposing(e) {
+  return Boolean(e?.isComposing || e?.keyCode === 229);
+}
+
 function escapeHtml(text) {
   return String(text ?? "")
     .replace(/&/g, "&amp;")
@@ -281,7 +285,8 @@ function formatInlineMarkdown(raw) {
   return withPlaceholders
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
+    // 仅匹配规范闭合的单星斜体，避免 C++ 指针 `Actor* a, Component* b` 被吞掉星号
+    .replace(/(^|[\s(（【"'：:])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?=[\s).,，。；;：:！!？?）】"']|$)/g, "$1<em>$2</em>")
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a data-ext-link="$2">$1</a>')
     .replace(/\u0000CODE_(\d+)\u0000/g, (_, i) => codeTokens[Number(i)] || "");
 }
@@ -374,8 +379,15 @@ function renderMarkdownPlainLines(lines) {
 }
 
 function renderMarkdownLite(text) {
-  const src = String(text ?? "").replace(/\r\n?/g, "\n");
-  const parts = src.split(/```([a-zA-Z0-9_.-]*)\n([\s\S]*?)```/g);
+  let src = String(text ?? "").replace(/\r\n?/g, "\n");
+  // 若流式输出中出现尚未闭合的围栏代码块，先虚拟补齐闭合避免后续 C++/命令内容被错当正文渲染
+  const fenceMatches = src.match(/(^|\n)```/g);
+  let unclosedFence = false;
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    src += "\n```";
+    unclosedFence = true;
+  }
+  const parts = src.split(/```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g);
   let html = "";
 
   for (let i = 0; i < parts.length; i += 3) {
@@ -429,13 +441,14 @@ function renderMarkdownLite(text) {
     }
 
     if (i + 2 < parts.length) {
+      const isTrailingUnclosed = unclosedFence && i + 3 >= parts.length;
       const lang = parts[i + 1] || "text";
       const code = parts[i + 2];
       const copyId = registerCopyText(code);
       html += `
         <div class="code-block">
           <div class="code-head">
-            <span>${escapeHtml(lang)}</span>
+            <span>${escapeHtml(lang)}${isTrailingUnclosed ? " · 生成中…" : ""}</span>
             <button type="button" class="mini-btn" data-copy-id="${copyId}">复制</button>
           </div>
           <pre><code>${escapeHtml(code)}</code></pre>
@@ -485,8 +498,22 @@ function pathKey(p) {
   return String(p || "").replace(/[\\/]+$/, "").toLowerCase();
 }
 
+function resolveSessionFilePath(filePath) {
+  const raw = String(filePath || "").trim();
+  if (!raw) return "";
+  if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith("/") || raw.startsWith("\\\\")) {
+    return raw;
+  }
+  const baseCwd = state.session?.cwd || state.selectedCwd || state.defaultCwd || "";
+  if (!baseCwd) return raw;
+  const sep = baseCwd.includes("\\") ? "\\" : "/";
+  const cleanRel = raw.replace(/^\.[\\/]+/, "").replace(/[\\/]+/g, sep);
+  return `${baseCwd.replace(/[\\/]+$/, "")}${sep}${cleanRel}`;
+}
+
 function toFileUri(filePath) {
-  const normalized = String(filePath || "").replace(/\\/g, "/");
+  const resolved = resolveSessionFilePath(filePath);
+  const normalized = resolved.replace(/\\/g, "/");
   if (/^[A-Za-z]:\//.test(normalized)) {
     return `file:///${normalized}`;
   }
@@ -1071,10 +1098,11 @@ function renderSidebar() {
 function getActiveConfigValues() {
   const s = state.session;
   const isDraft = state.draftingNew || !s;
+  const hasSessionOpts = Array.isArray(s?.configOptions) && s.configOptions.length > 0;
   const configOpts = !isDraft
-    ? Array.isArray(s?.configOptions)
+    ? hasSessionOpts
       ? s.configOptions
-      : []
+      : state.defaultConfigOptions
     : state.defaultConfigOptions;
 
   const modeOpt = configOpts.find((o) => o.id === "mode" || o.category === "mode") || null;
@@ -1084,15 +1112,26 @@ function getActiveConfigValues() {
 
   const currentMode = isDraft
     ? state.draftModeId || modeOpt?.currentValue || "agent"
-    : modeOpt?.currentValue || s?.modes?.currentModeId || state.draftModeId;
+    : (hasSessionOpts ? modeOpt?.currentValue : null) ||
+      s?.modes?.currentModeId ||
+      modeOpt?.currentValue ||
+      state.draftModeId;
+
+  const sessionModelRaw = s?.models?.currentModelId || "";
+  const sessionModelId =
+    sessionModelRaw && modelOpt
+      ? flattenConfigOptions(modelOpt).find(
+          (o) => o.value === sessionModelRaw || sessionModelRaw.startsWith(`${o.value}/`),
+        )?.value || sessionModelRaw
+      : sessionModelRaw;
 
   const currentModel = isDraft
     ? state.draftModelId || modelOpt?.currentValue || ""
-    : modelOpt?.currentValue || s?.models?.currentModelId || "";
+    : (hasSessionOpts ? modelOpt?.currentValue : null) || sessionModelId || modelOpt?.currentValue || "";
 
   const currentEffort = isDraft
     ? state.draftEffort || effortOpt?.currentValue || ""
-    : effortOpt?.currentValue || "";
+    : (hasSessionOpts ? effortOpt?.currentValue : null) || effortOpt?.currentValue || "";
 
   return { isDraft, modeOpt, modelOpt, effortOpt, currentMode, currentModel, currentEffort };
 }
@@ -2340,11 +2379,25 @@ function renderAccountsModal() {
         ? `<span>来源: ${escapeHtml(sourceLabels[acct.source])}</span>`
         : "";
       const rl = acct.lastRateLimits;
+      const nowMs = Date.now();
       const quotaParts = [];
-      if (rl?.primary) quotaParts.push(`${rl.primary.windowLabel} ${rl.primary.leftPercent}%`);
+      if (rl?.primary) {
+        const resetPassed =
+          rl.primary.leftPercent < 100 &&
+          Number.isFinite(rl.primary.resetsAtMs) &&
+          rl.primary.resetsAtMs <= nowMs;
+        quotaParts.push(
+          `${rl.primary.windowLabel} ${rl.primary.leftPercent}%${resetPassed ? " (应已重置)" : ""}`,
+        );
+      }
       if (rl?.secondary) quotaParts.push(`${rl.secondary.windowLabel} ${rl.secondary.leftPercent}%`);
+      const updatedHint = rl?.updatedAt
+        ? ` · ${new Date(rl.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}记录`
+        : "";
       const quotaText =
-        quotaParts.length > 0 ? `<span>上次额度: ${escapeHtml(quotaParts.join(" · "))}</span>` : "";
+        quotaParts.length > 0
+          ? `<span>额度: ${escapeHtml(quotaParts.join(" · ") + updatedHint)}</span>`
+          : "";
 
       if (state.editingAccountId === acct.id) {
         return `
@@ -2860,6 +2913,7 @@ async function submitAddProject() {
 
 el.addProjectConfirmBtn.onclick = submitAddProject;
 el.addProjectInput.onkeydown = (e) => {
+  if (isImeComposing(e)) return;
   if (e.key === "Enter") {
     e.preventDefault();
     submitAddProject();
@@ -2990,6 +3044,7 @@ el.reconnectBtn.onclick = performReconnect;
 el.newThreadBtn.onclick = () => startNewDraft(state.defaultCwd, false);
 
 el.sidebarList.onkeydown = async (e) => {
+  if (isImeComposing(e)) return;
   const input = e.target.closest("[data-inline-rename]");
   if (!input) return;
   if (e.key === "Enter") {
@@ -3306,6 +3361,7 @@ if (el.acctApiKeySaveBtn) {
 }
 if (el.acctApiKeyInput && el.acctApiKeySaveBtn) {
   el.acctApiKeyInput.onkeydown = (e) => {
+    if (isImeComposing(e)) return;
     if (e.key === "Enter") {
       e.preventDefault();
       el.acctApiKeySaveBtn.click();
@@ -3314,6 +3370,7 @@ if (el.acctApiKeyInput && el.acctApiKeySaveBtn) {
 }
 if (el.acctApiKeyAliasInput && el.acctApiKeySaveBtn) {
   el.acctApiKeyAliasInput.onkeydown = (e) => {
+    if (isImeComposing(e)) return;
     if (e.key === "Enter") {
       e.preventDefault();
       el.acctApiKeySaveBtn.click();
@@ -3394,6 +3451,7 @@ if (el.acctImportCcSwitchBtn) {
 }
 if (el.acctList) {
   el.acctList.onkeydown = (e) => {
+    if (isImeComposing(e)) return;
     const input = e.target.closest("[data-acct-alias-input]");
     if (!input) return;
     if (e.key === "Enter") {
@@ -3679,12 +3737,13 @@ el.timeline.onclick = async (e) => {
   if (openFileBtn) {
     const filePath = openFileBtn.getAttribute("data-open-file");
     if (!filePath) return;
+    const resolvedPath = resolveSessionFilePath(filePath);
     if (state.canMessageHost) {
       try {
         const res = await app.request(
           {
             method: "com.google.antigravity/toggle-aux-pane",
-            params: { tabType: "fileView", uri: toFileUri(filePath) },
+            params: { tabType: "fileView", uri: toFileUri(resolvedPath) },
           },
           z.object({ isError: z.boolean().optional() }).passthrough(),
         );
@@ -3694,10 +3753,10 @@ el.timeline.onclick = async (e) => {
       }
     }
     try {
-      await navigator.clipboard.writeText(filePath);
+      await navigator.clipboard.writeText(resolvedPath);
       showToast("已复制文件路径");
     } catch {
-      showToast(filePath);
+      showToast(resolvedPath);
     }
     return;
   }
@@ -4024,6 +4083,7 @@ async function submitPrompt(overrideText) {
 
 el.sendBtn.onclick = () => submitPrompt();
 el.promptInput.onkeydown = (e) => {
+  if (isImeComposing(e)) return;
   if (state.activePopoverKey === "slash-picker" && el.popoverMenu.classList.contains("open")) {
     const list = getFilteredSlashCommands(el.promptInput.value);
     if (e.key === "ArrowDown") {

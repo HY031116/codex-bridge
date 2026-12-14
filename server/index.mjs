@@ -256,8 +256,14 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     },
     async ({ sessionId, cwd } = {}) => {
       const ws = await resolveWorkspaceContext(cwd);
-      const opts = await activeBridge.getSessionOptions({ cwd: ws.defaultCwd, forceRefresh: true });
-      const list = await activeBridge.listSessions({ includeRemote: true });
+      await activeBridge.ensureConnected();
+      const [opts, list] = await Promise.all([
+        activeBridge.getSessionOptions({
+          cwd: ws.defaultCwd,
+          forceRefresh: !activeBridge.optionsRefreshedThisRun,
+        }),
+        activeBridge.listSessions({ includeRemote: true }),
+      ]);
       activeBridge.refreshRateLimitsInBackground();
       const targetId = sessionId || list.activeSessionId;
       const snapshot = targetId ? await activeBridge.getSessionSnapshot(targetId, { hydrate: Boolean(sessionId) }) : null;
