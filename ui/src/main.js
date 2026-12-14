@@ -531,18 +531,20 @@ function collectKnownProjects() {
   const hiddenSet = new Set((state.projectPrefs.hiddenProjects || []).map(pathKey));
   const pluginKey = state.pluginRoot ? pathKey(state.pluginRoot) : "";
 
-  const add = (cwd) => {
+  const add = (cwd, { allowPluginRoot = false } = {}) => {
     if (!cwd) return;
     const key = pathKey(cwd);
-    if (!key || hiddenSet.has(key) || (pluginKey && key === pluginKey)) return;
+    if (!key || hiddenSet.has(key) || (!allowPluginRoot && pluginKey && key === pluginKey)) return;
     if (!map.has(key)) map.set(key, cwd);
   };
 
   if (state.defaultCwd) add(state.defaultCwd);
   for (const r of state.workspaceRoots || []) add(r);
-  for (const p of state.projectPrefs.pinnedProjects || []) add(p);
+  for (const p of state.projectPrefs.pinnedProjects || []) add(p, { allowPluginRoot: true });
   for (const s of state.sessions) {
-    if (s.cwd && (state.showOtherAccountSessions || !s.isOtherAccount)) add(s.cwd);
+    if (s.cwd && (state.showOtherAccountSessions || !s.isOtherAccount)) {
+      add(s.cwd, { allowPluginRoot: true });
+    }
   }
   return Array.from(map.values());
 }
@@ -957,7 +959,7 @@ function renderSidebar() {
   for (const s of filteredSessions) {
     const cwd = s.cwd || state.defaultCwd || "workspace";
     const key = pathKey(cwd);
-    if (hiddenSet.has(key) || (pluginKey && key === pluginKey)) continue;
+    if (hiddenSet.has(key)) continue;
     if (!groups.has(key)) groups.set(key, { cwd, items: [] });
     groups.get(key).items.push(s);
   }
@@ -1052,7 +1054,7 @@ function renderSidebar() {
 
   // 仅在“其他会话”展示未归入上方可见项目的会话，避免同会话上下重复占屏
   const orphanSessions = filteredSessions.filter(
-    (s) => !assignedSessionIds.has(s.sessionId) && !(pluginKey && pathKey(s.cwd) === pluginKey),
+    (s) => !assignedSessionIds.has(s.sessionId),
   );
   const recentRows = orphanSessions.slice(0, 12).map((s) => renderThreadRow(s, true)).join("");
 
