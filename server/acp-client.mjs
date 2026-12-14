@@ -114,8 +114,14 @@ export function readDiskAuthFingerprint(codexHome = resolveCodexHomeDir()) {
       parts.push(`auth:${hash}`);
       try {
         const parsed = JSON.parse(buf.toString("utf-8"));
-        authMode = parsed?.auth_mode || (parsed?.OPENAI_API_KEY ? "api_key" : null);
+        const apiKey =
+          typeof parsed?.OPENAI_API_KEY === "string" ? parsed.OPENAI_API_KEY.trim() : "";
+        authMode = parsed?.auth_mode || (apiKey ? "api_key" : null);
         accountId = parsed?.tokens?.account_id ?? null;
+        if (!accountId && apiKey) {
+          const keyHash = crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 12);
+          accountId = `apikey:${keyHash}`;
+        }
       } catch {
         // 忽略损坏 JSON，仅保留文件内容哈希
       }
@@ -124,21 +130,25 @@ export function readDiskAuthFingerprint(codexHome = resolveCodexHomeDir()) {
     // 不可读时忽略
   }
 
-  try {
-    const gsPath = path.join(codexHome, ".codex-global-state.json");
-    if (fs.existsSync(gsPath)) {
-      const gs = JSON.parse(fs.readFileSync(gsPath, "utf-8"));
-      const owner = gs?.["electron-renderer-content-owner"] || "";
-      const gsAccountId =
-        (owner && gs?.[`electron-owner-atoms:${owner}`]?.["local-document-identity"]?.accountId) ||
-        "";
-      if (owner || gsAccountId) {
-        parts.push(`gs:${owner}:${gsAccountId}`);
-        if (!accountId && gsAccountId) accountId = gsAccountId;
+  // 仅当 auth.json 未提供有效账号标识时才回退读取 .codex-global-state.json，
+  // 避免常驻 Codex Desktop App 遗留的旧 local-document-identity 引发误报切号
+  if (parts.length === 0 || (!accountId && authMode !== "api_key")) {
+    try {
+      const gsPath = path.join(codexHome, ".codex-global-state.json");
+      if (fs.existsSync(gsPath)) {
+        const gs = JSON.parse(fs.readFileSync(gsPath, "utf-8"));
+        const owner = gs?.["electron-renderer-content-owner"] || "";
+        const gsAccountId =
+          (owner && gs?.[`electron-owner-atoms:${owner}`]?.["local-document-identity"]?.accountId) ||
+          "";
+        if (owner || gsAccountId) {
+          parts.push(`gs:${owner}:${gsAccountId}`);
+          if (!accountId && gsAccountId) accountId = gsAccountId;
+        }
       }
+    } catch {
+      // 忽略全局状态读取失败
     }
-  } catch {
-    // 忽略全局状态读取失败
   }
 
   if (parts.length === 0) return null;
@@ -635,7 +645,7 @@ export function normalizeRateLimits(raw) {
 /**
  * 通过本机 codex app-server 只读查询当前账号的速率限制与额度信息（不创建会话、零 token 消耗）。
  */
-function readCodexRateLimitsViaBinary(exePath, timeoutMs = 6000) {
+function readCodexRateLimitsViaBinary(exePath, timeoutMs = 4500, codexHome = null) {
   if (!exePath) return Promise.resolve(null);
   return new Promise((resolve) => {
     let settled = false;
@@ -657,6 +667,10 @@ function readCodexRateLimitsViaBinary(exePath, timeoutMs = 6000) {
 
     try {
       child = spawn(exePath, ["app-server"], {
+        env: {
+          ...process.env,
+          ...(codexHome ? { CODEX_HOME: codexHome } : {}),
+        },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -1520,7 +1534,7 @@ export class CodexAcpBridge {
           if (exePath) {
             this.codexBinaryPath = exePath;
           }
-          raw = await readCodexRateLimitsViaBinary(exePath);
+          raw = await readCodexRateLimitsViaBinary(exePath, 4500, this.codexHome);
         }
       } catch {
         raw = null;
@@ -1607,13 +1621,13 @@ export class CodexAcpBridge {
       await this.ensureConnected();
       await this.getAuthStatus({ refresh: true });
       if (refreshOptions) {
-        await this.getSessionOptions({
-          cwd: cwd || this.defaultCwd,
-          forceRefresh: true,
-        });
-      }
-      if (refreshOptions) {
-        await this.getRateLimits({ forceRefresh: true });
+        await Promise.all([
+          this.getSessionOptions({
+            cwd: cwd || this.defaultCwd,
+            forceRefresh: true,
+          }),
+          this.getRateLimits({ forceRefresh: true }),
+        ]);
       }
       this._reconcileActiveSessionForCurrentAccount();
       await this.accountManager
@@ -1666,6 +1680,7 @@ export class CodexAcpBridge {
         stdio: ["pipe", "pipe", "pipe"],
         env: {
           ...process.env,
+          ...(this.codexHome ? { CODEX_HOME: this.codexHome } : {}),
           ...(codexPath ? { CODEX_PATH: codexPath } : {}),
           // 优先使用外部环境变量，其次读取插件全局设置中的默认模式（默认 agent）
           INITIAL_AGENT_MODE:
@@ -2096,6 +2111,10 @@ export class CodexAcpBridge {
       session.updatedAt = Date.now();
     }
     this.permissionWaiters.delete(permissionId);
+    if (this.dataDir) {
+      const markerPath = path.join(this.dataDir, "watches", `delegated_${toSafeEventFileName(permissionId)}`);
+      void fsp.unlink(markerPath).catch(() => {});
+    }
 
     if (cancel) {
       waiter.resolve({ outcome: { outcome: "cancelled" } });
@@ -2408,6 +2427,7 @@ export class CodexAcpBridge {
           const prev = this.persistedIndex.get(item.sessionId);
           const ts = item.updatedAt ? Date.parse(item.updatedAt) : 0;
           if (!prev) {
+            const meta = this._getRolloutMeta(item.sessionId);
             this.persistedIndex.set(item.sessionId, {
               sessionId: item.sessionId,
               title: item.title || item.sessionId,
@@ -2415,8 +2435,9 @@ export class CodexAcpBridge {
               createdBy: "user",
               createdAt: Number.isFinite(ts) ? ts : 0,
               updatedAt: Number.isFinite(ts) ? ts : 0,
-              accountId: currentAccountId,
-              accountEmail: currentEmail,
+              accountId: meta?.creatorAccountId || currentAccountId,
+              accountEmail: meta?.creatorAccountId && meta.creatorAccountId !== currentAccountId ? null : currentEmail,
+              rolloutPath: meta?.rolloutPath ?? null,
             });
             indexDirty = true;
           } else {
@@ -2707,6 +2728,21 @@ export class CodexAcpBridge {
     }
 
     const watchedSet = await this.getActiveWatchedSessionIds();
+    const pendingPermissions = structuredClone(session.pendingPermissions || []).map((p) => {
+      if (!this.dataDir || !p?.permissionId) return p;
+      const markerPath = path.join(
+        this.dataDir,
+        "watches",
+        `delegated_${toSafeEventFileName(p.permissionId)}`,
+      );
+      let delegatedByHost = false;
+      try {
+        delegatedByHost = fs.existsSync(markerPath);
+      } catch {
+        delegatedByHost = false;
+      }
+      return delegatedByHost ? { ...p, delegatedByHost: true } : p;
+    });
     const effectiveError = session.lastError || rolloutError || null;
     const effectiveStatus =
       !session.live && session.status === "idle" && effectiveError ? "error" : session.status;
@@ -2729,7 +2765,7 @@ export class CodexAcpBridge {
       configOptions: structuredClone(session.configOptions),
       availableCommands: structuredClone(session.availableCommands || []),
       timeline: structuredClone(timeline),
-      pendingPermissions: structuredClone(session.pendingPermissions),
+      pendingPermissions,
       lastStopReason: session.lastStopReason,
       lastError: effectiveError,
       usage: session.usage ? structuredClone(session.usage) : null,
@@ -3207,14 +3243,42 @@ export class CodexAcpBridge {
   }
 
   /**
-   * 列出本机插件账号库中的已保存账号（仅脱敏元数据，绝不返回明文凭据）。
+   * 列出本机插件账号库中的已保存账号（若后台浏览器登录刚完成且需要自动切号，会自动完成切号重连）。
    */
-  async listManagedAccounts() {
+  async listManagedAccounts({ cwd } = {}) {
     await this.loadPersistedIndex();
+    const pendingId = this.accountManager.consumePendingAutoSwitchId();
+    if (pendingId && !this.hasRunningTurn()) {
+      try {
+        const sw = await this.switchManagedAccount({ id: pendingId, cwd });
+        return {
+          ...sw,
+          autoSwitchedFromLogin: true,
+        };
+      } catch {
+        // 自动切换失败时继续返回最新账号列表与状态
+      }
+    }
     return this.accountManager.listAccounts({
       authStatus: this.authStatus,
       rateLimits: this.rateLimits,
     });
+  }
+
+  /**
+   * 异步发起官方 ChatGPT 浏览器 OAuth 登录，避免长时间占用单个 MCP 请求导致超时。
+   */
+  async startManagedChatGptLogin({ alias = "", autoSwitch = true } = {}) {
+    await this.loadPersistedIndex();
+    const startRes = await this.accountManager.startChatGptLogin({ alias, autoSwitch });
+    const accountsData = await this.accountManager.listAccounts({
+      authStatus: this.authStatus,
+      rateLimits: this.rateLimits,
+    });
+    return {
+      ...startRes,
+      accountsData,
+    };
   }
 
   /**

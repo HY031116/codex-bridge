@@ -406,11 +406,16 @@
         border-color: rgba(248, 113, 113, 0.4);
       }
       @media (max-width: 480px) {
-        .header-quota-pill {
+        .header-quota-pill,
+        .header-project-badge {
           display: none !important;
         }
-        .header-project-badge {
-          max-width: 78px;
+        .acct-card {
+          flex-wrap: wrap;
+        }
+        .acct-actions {
+          width: 100%;
+          justify-content: flex-end;
         }
       }
 
@@ -2067,6 +2072,54 @@
         flex-wrap: wrap;
         gap: 7px;
       }
+      .acct-status-banner {
+        display: none;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 10px;
+        border-radius: 8px;
+        background: var(--accent-soft);
+        border: 1px solid rgba(96, 165, 250, 0.28);
+        color: var(--fg-1);
+        font-size: 11.5px;
+      }
+      .acct-status-banner.show {
+        display: flex;
+      }
+      .acct-status-banner.err {
+        background: var(--err-soft);
+        border-color: rgba(248, 113, 113, 0.35);
+        color: var(--err);
+      }
+      .side-more-btn {
+        width: 100%;
+        border: none;
+        background: transparent;
+        color: var(--fg-3);
+        font-family: inherit;
+        font-size: 11px;
+        padding: 4px 8px 4px 26px;
+        text-align: left;
+        cursor: pointer;
+        border-radius: 6px;
+      }
+      .side-more-btn:hover {
+        background: var(--bg-hover);
+        color: var(--fg-1);
+      }
+      .quota-switch-link {
+        border: none;
+        background: transparent;
+        color: var(--accent);
+        font-family: inherit;
+        font-size: 10.5px;
+        padding: 1px 4px;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      .quota-switch-link:hover {
+        background: var(--accent-soft);
+      }
     </style>
   </head>
   <body>
@@ -2118,12 +2171,15 @@
               <span>剩余额度</span>
               <span id="quotaPlanBadge" class="quota-plan-badge" style="display:none"></span>
             </div>
-            <button id="quotaRefreshBtn" class="icon-btn" type="button" style="width:20px;height:20px" title="刷新 Codex 额度">
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="23 4 23 10 17 10"></polyline>
-                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-              </svg>
-            </button>
+            <div style="display:flex;align-items:center;gap:2px">
+              <button id="quotaSwitchAcctBtn" class="quota-switch-link" type="button" style="display:none" title="打开账号管理切换可用账号">切号</button>
+              <button id="quotaRefreshBtn" class="icon-btn" type="button" style="width:20px;height:20px" title="刷新 Codex 额度">
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="23 4 23 10 17 10"></polyline>
+                  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                </svg>
+              </button>
+            </div>
           </div>
           <div id="quotaRows" class="quota-rows"></div>
         </div>
@@ -2463,6 +2519,10 @@
                 <button id="acctImportCcSwitchBtn" type="button" class="btn" style="display:none">从 CC Switch 同步</button>
               </div>
               <div id="acctLoginHint" class="hint" style="display:none">正在打开浏览器进行 OpenAI 官方 OAuth 登录，完成后将自动保存并切换…</div>
+              <div id="acctBusyBanner" class="acct-status-banner">
+                <span class="thread-spinner"></span>
+                <span id="acctBusyText">正在处理…</span>
+              </div>
               <div id="acctApiKeyForm" class="acct-apikey-form">
                 <div class="field-group">
                   <label for="acctApiKeyInput">OpenAI API Key</label>
@@ -2488,7 +2548,7 @@
           </div>
 
           <div class="settings-foot">
-            <span class="hint">切换账号后将自动切换侧边栏会话列表</span>
+            <span class="hint">切换对插件/CLI立即生效；独立 Codex 桌面 App 需重启同步</span>
             <button id="accountsDoneBtn" type="button" class="btn">关闭</button>
           </div>
         </div>

@@ -360,6 +360,24 @@ function check() {
       s.event.status === "waiting_permission",
   );
   if (waiting) {
+    const nowCheck = Date.now();
+    for (const p of waiting.event?.pendingPermissions || []) {
+      if (
+        p?.permissionId &&
+        !opts.skipPermissions.has(p.permissionId) &&
+        !p.holdAutoDelegate &&
+        Number(p.delegateAfterMs) > 0 &&
+        Number.isFinite(p.delegateAt) &&
+        nowCheck >= p.delegateAt
+      ) {
+        try {
+          const marker = path.join(watchesDir, `delegated_${toSafeEventFileName(p.permissionId)}`);
+          fs.writeFileSync(marker, JSON.stringify({ permissionId: p.permissionId, delegatedAt: nowCheck }), "utf-8");
+        } catch {
+          // 忽略防重标记写入失败
+        }
+      }
+    }
     const out = opts.mode === "all" ? snapshots.map((s) => s.event || { sessionId: s.sessionId, status: "running" }) : [waiting.event];
     finish(out, false);
     return;

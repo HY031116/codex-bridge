@@ -54,6 +54,7 @@ const el = {
   sidebarList: document.getElementById("sidebarList"),
   sideQuota: document.getElementById("sideQuota"),
   quotaPlanBadge: document.getElementById("quotaPlanBadge"),
+  quotaSwitchAcctBtn: document.getElementById("quotaSwitchAcctBtn"),
   quotaRefreshBtn: document.getElementById("quotaRefreshBtn"),
   quotaRows: document.getElementById("quotaRows"),
   sideFooter: document.getElementById("sideFooter"),
@@ -87,6 +88,8 @@ const el = {
   acctToggleApiKeyBtn: document.getElementById("acctToggleApiKeyBtn"),
   acctImportCcSwitchBtn: document.getElementById("acctImportCcSwitchBtn"),
   acctLoginHint: document.getElementById("acctLoginHint"),
+  acctBusyBanner: document.getElementById("acctBusyBanner"),
+  acctBusyText: document.getElementById("acctBusyText"),
   acctApiKeyForm: document.getElementById("acctApiKeyForm"),
   acctApiKeyInput: document.getElementById("acctApiKeyInput"),
   acctApiKeyAliasInput: document.getElementById("acctApiKeyAliasInput"),
@@ -212,10 +215,17 @@ const state = {
     currentAccountKey: null,
     hasCcSwitch: false,
     loginInFlight: false,
+    loginStatus: "idle",
+    loginError: null,
+    loginLastAccount: null,
     accounts: [],
   },
   accountsBusy: false,
+  accountsStatusMsg: "",
+  accountsErrorMsg: "",
+  acctLoginPollTimer: null,
   editingAccountId: null,
+  expandedProjectGroups: new Set(),
   handoverInFlight: false,
   autoHydratingSessionId: null,
   canMessageHost: false,
@@ -294,31 +304,73 @@ function parseTableAlignRow(line, colCount) {
 
 function renderMarkdownPlainLines(lines) {
   if (lines.length === 0) return "";
-  if (lines.length === 1 && /^---+$/.test(lines[0].trim())) {
-    return "<hr>";
+  const chunks = [];
+  let i = 0;
+
+  const isUl = (l) => /^\s*[-*]\s+/.test(l);
+  const isOl = (l) => /^\s*\d+\.\s+/.test(l);
+  const isQuote = (l) => /^>\s?/.test(l);
+  const isHr = (l) => /^---+$/.test(l.trim());
+  const isHeading = (l) => /^#{1,4}\s+/.test(l);
+
+  while (i < lines.length) {
+    const cur = lines[i];
+    if (isHr(cur)) {
+      chunks.push("<hr>");
+      i += 1;
+      continue;
+    }
+    if (isHeading(cur)) {
+      const m = cur.match(/^(#{1,4})\s+(.*)$/);
+      const tag = `h${Math.min(3, m[1].length)}`;
+      chunks.push(`<${tag}>${formatInlineMarkdown(m[2])}</${tag}>`);
+      i += 1;
+      continue;
+    }
+    if (isUl(cur)) {
+      const items = [];
+      while (i < lines.length && isUl(lines[i])) {
+        items.push(`<li>${formatInlineMarkdown(lines[i].replace(/^\s*[-*]\s+/, ""))}</li>`);
+        i += 1;
+      }
+      chunks.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+    if (isOl(cur)) {
+      const items = [];
+      while (i < lines.length && isOl(lines[i])) {
+        items.push(`<li>${formatInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+        i += 1;
+      }
+      chunks.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+    if (isQuote(cur)) {
+      const quotes = [];
+      while (i < lines.length && isQuote(lines[i])) {
+        quotes.push(formatInlineMarkdown(lines[i].replace(/^>\s?/, "")));
+        i += 1;
+      }
+      chunks.push(`<blockquote>${quotes.join("<br>")}</blockquote>`);
+      continue;
+    }
+    const para = [];
+    while (
+      i < lines.length &&
+      !isHr(lines[i]) &&
+      !isHeading(lines[i]) &&
+      !isUl(lines[i]) &&
+      !isOl(lines[i]) &&
+      !isQuote(lines[i])
+    ) {
+      para.push(lines[i]);
+      i += 1;
+    }
+    if (para.length > 0) {
+      chunks.push(`<p>${para.map(formatInlineMarkdown).join("<br>")}</p>`);
+    }
   }
-  if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
-    const items = lines
-      .map((l) => `<li>${formatInlineMarkdown(l.replace(/^\s*[-*]\s+/, ""))}</li>`)
-      .join("");
-    return `<ul>${items}</ul>`;
-  }
-  if (lines.every((l) => /^\s*\d+\.\s+/.test(l))) {
-    const items = lines
-      .map((l) => `<li>${formatInlineMarkdown(l.replace(/^\s*\d+\.\s+/, ""))}</li>`)
-      .join("");
-    return `<ol>${items}</ol>`;
-  }
-  if (lines.length === 1 && /^#{1,4}\s+/.test(lines[0])) {
-    const m = lines[0].match(/^(#{1,4})\s+(.*)$/);
-    const tag = `h${Math.min(3, m[1].length)}`;
-    return `<${tag}>${formatInlineMarkdown(m[2])}</${tag}>`;
-  }
-  if (lines.every((l) => /^>\s?/.test(l))) {
-    const quote = lines.map((l) => formatInlineMarkdown(l.replace(/^>\s?/, ""))).join("<br>");
-    return `<blockquote>${quote}</blockquote>`;
-  }
-  return `<p>${lines.map(formatInlineMarkdown).join("<br>")}</p>`;
+  return chunks.join("");
 }
 
 function renderMarkdownLite(text) {
@@ -630,7 +682,9 @@ function applyServerSnapshot(payload, meta = null) {
     state.otherAccountCount = payload.otherAccountCount;
   }
   const accountSwitched = Boolean(
-    prevAccountId && state.currentAccountId && prevAccountId !== state.currentAccountId,
+    (state.currentAccountId && prevAccountId !== state.currentAccountId) ||
+      payload.autoSwitchedFromLogin ||
+      payload.switchedAccount,
   );
   if (payload.authStale !== undefined) {
     state.authStale = Boolean(payload.authStale);
@@ -661,9 +715,11 @@ function applyServerSnapshot(payload, meta = null) {
   if (Array.isArray(payload.workspaceRoots)) {
     state.workspaceRoots = payload.workspaceRoots;
   }
-  if (Array.isArray(payload.defaultConfigOptions) && payload.defaultConfigOptions.length > 0) {
-    state.defaultConfigOptions = payload.defaultConfigOptions;
-    sanitizeDraftConfigFromOptions();
+  if (Array.isArray(payload.defaultConfigOptions)) {
+    if (payload.defaultConfigOptions.length > 0 || accountSwitched) {
+      state.defaultConfigOptions = payload.defaultConfigOptions;
+      sanitizeDraftConfigFromOptions();
+    }
   }
   if (payload.projectPrefs) {
     state.projectPrefs = payload.projectPrefs;
@@ -685,9 +741,19 @@ function applyServerSnapshot(payload, meta = null) {
       state.otherAccountCount = payload.sessions.filter((s) => s.isOtherAccount).length;
     }
   }
-  if (accountSwitched && !state.showOtherAccountSessions) {
+  if (accountSwitched && (prevAccountId || payload.autoSwitchedFromLogin || payload.switchedAccount)) {
     state.activeSessionId = payload.activeSessionId || null;
     state.lastRenderedSignature = "";
+    state.lastRenderedSessionId = null;
+    state.optimisticUserText = null;
+    state.optimisticImages = [];
+    state.pendingImages = [];
+    state.editingSessionId = null;
+    state.heldPermissionIds.clear();
+    state.delegatedPermissionIds.clear();
+    state.openDetailKeys.clear();
+    state.closedDefaultDetailKeys.clear();
+    renderComposerAttachments();
     if (!state.activeSessionId) {
       state.draftingNew = true;
       state.session = null;
@@ -915,7 +981,16 @@ function renderSidebar() {
     const selectedCls =
       state.draftingNew && pathKey(state.selectedCwd) === key ? "selected-project" : "";
     for (const item of group.items) assignedSessionIds.add(item.sessionId);
-    const rows = collapsed ? "" : group.items.slice(0, 8).map((s) => renderThreadRow(s, false)).join("");
+    const isExpanded = state.expandedProjectGroups.has(key);
+    const visibleLimit = query || isExpanded ? group.items.length : 8;
+    const visibleItems = group.items.slice(0, visibleLimit);
+    const rows = collapsed ? "" : visibleItems.map((s) => renderThreadRow(s, false)).join("");
+    const moreBtnHtml =
+      !collapsed && !query && group.items.length > 8
+        ? `<button type="button" class="side-more-btn" data-toggle-more-proj="${escapeHtml(key)}">${
+            isExpanded ? "收起较早会话" : `显示全部 ${group.items.length} 条历史会话`
+          }</button>`
+        : "";
     const countBadge =
       group.items.length > 0 ? `<span class="project-count">${group.items.length}</span>` : "";
     projectBlocks.push(`
@@ -932,7 +1007,7 @@ function renderSidebar() {
             <button type="button" class="icon-btn" data-remove-project="${escapeHtml(group.cwd)}" title="从项目栏隐藏">${closeSvg}</button>
           </div>
         </div>
-        ${rows}
+        ${rows}${moreBtnHtml}
       </div>
     `);
   }
@@ -1537,15 +1612,26 @@ function renderTimeline() {
 
   const html = renderedChunks.join("");
 
+  const lastAssistantText = [...(s?.timeline || [])]
+    .reverse()
+    .find((i) => i.kind === "assistant")
+    ?.text?.slice(-800) || "";
+  const isRateLimitZero = Boolean(
+    state.rateLimits &&
+      (state.rateLimits.ordinaryUsageAllowed === false ||
+        state.rateLimits.spendControlReached ||
+        (state.rateLimits.primary && state.rateLimits.primary.leftPercent <= 0)),
+  );
+  const quotaErrRe =
+    /usage limit|quota|rate limit|insufficient_quota|not supported when using codex|401|unauthorized|upgrade to pro/i;
   const isQuotaOrAuthErr = Boolean(
-    s?.lastError &&
-      /usage limit|quota|rate limit|not supported when using codex|401|unauthorized|account/i.test(
-        s.lastError,
-      ),
+    quotaErrRe.test(s?.lastError || "") ||
+      quotaErrRe.test(lastAssistantText) ||
+      (s?.lastError && isRateLimitZero),
   );
   const errorTipHtml =
     isQuotaOrAuthErr && !s?.isOtherAccount
-      ? `<div class="error-card-tip">提示：检测到额度或账号权限受限。可在外部切换 Codex 账号后点击下方「重连并刷新」，再从「显示其他账号」交给 Antigravity 接力继续。</div>`
+      ? `<div class="error-card-tip">提示：检测到账号额度或授权受限。可点击下方「切换账号」一键切换其他可用账号，或点「${state.canMessageHost ? "交给 Antigravity 接力" : "复制接力上下文"}」由主助手切换账号/直接接手继续。</div>`
       : "";
   const errorHtml =
     s?.lastError && !isRunning
@@ -1691,7 +1777,7 @@ function updatePermCountdownBanner() {
   if (el.permHoldBtn) el.permHoldBtn.style.display = "none";
   clearPermCountdownTimer();
 
-  if (state.session?.watchedByHost) {
+  if (current.delegatedByHost || state.session?.watchedByHost) {
     el.permCountdownText.innerHTML = "已超时，正由 Antigravity 后台接管审批…";
     return;
   }
@@ -1708,7 +1794,7 @@ function updatePermCountdownBanner() {
         })
         .then(() => showToast("审批超时，已自动交由 Antigravity 处理"))
         .catch(() => {
-          state.delegatedPermissionIds.delete(current.permissionId);
+          el.permCountdownText.innerHTML = "自动代审通知发送失败，请手动点击上方按钮确认";
         });
     }
   }
@@ -1898,6 +1984,17 @@ function renderQuotaDisplay() {
     }
   }
 
+  if (el.quotaSwitchAcctBtn) {
+    const showSwitch = Boolean(
+      state.connected &&
+        rl &&
+        (rl.ordinaryUsageAllowed === false ||
+          rl.spendControlReached ||
+          (rl.primary && rl.primary.leftPercent <= 10)),
+    );
+    el.quotaSwitchAcctBtn.style.display = showSwitch ? "inline-flex" : "none";
+  }
+
   if (el.quotaRefreshBtn) {
     el.quotaRefreshBtn.disabled = !state.connected || state.rateLimitsLoading;
   }
@@ -1951,8 +2048,14 @@ function renderAccountFooter() {
     el.accountStatusLabel.textContent = "未登录 Codex";
     el.accountStatusPill.title = `请在 Codex 中登录后点击右侧重连${ver}`;
   } else if (auth?.label) {
-    el.accountStatusLabel.textContent = auth.label;
-    el.accountStatusPill.title = `当前账号：${auth.label}${ver}`;
+    const activeSaved = (state.accountsData?.accounts || []).find(
+      (a) => a.isActive || (state.currentAccountId && a.accountId === state.currentAccountId),
+    );
+    const displayLabel = activeSaved?.alias
+      ? `${activeSaved.alias} (${auth.email || activeSaved.email || auth.label})`
+      : auth.label;
+    el.accountStatusLabel.textContent = displayLabel;
+    el.accountStatusPill.title = `当前账号：${displayLabel}${ver}（点击管理与切换）`;
   } else {
     el.accountStatusLabel.textContent = `Codex 已连接${ver}`;
     el.accountStatusPill.title = `Codex 已连接${ver}`;
@@ -2123,7 +2226,57 @@ function closeSettingsModal() {
   el.settingsModal?.classList.remove("open");
 }
 
+function stopAccountLoginPolling() {
+  if (state.acctLoginPollTimer) {
+    clearInterval(state.acctLoginPollTimer);
+    state.acctLoginPollTimer = null;
+  }
+}
+
+function startAccountLoginPolling() {
+  if (state.acctLoginPollTimer) return;
+  state.acctLoginPollTimer = setInterval(async () => {
+    if (!state.connected) {
+      stopAccountLoginPolling();
+      return;
+    }
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_accounts",
+        arguments: { action: "list" },
+      });
+      const sc = res?.structuredContent;
+      if (sc?.autoSwitchedFromLogin) {
+        stopAccountLoginPolling();
+        state.accountsBusy = false;
+        state.accountsStatusMsg = "";
+        state.accountsErrorMsg = "";
+        applyServerSnapshot(sc);
+        showToast(`已登录并切换账号${state.authStatus?.label ? `（${state.authStatus.label}）` : ""}`);
+        closeAccountsModal();
+        return;
+      }
+      if (sc?.accountsData) {
+        state.accountsData = sc.accountsData;
+        if (!sc.accountsData.loginInFlight) {
+          stopAccountLoginPolling();
+          if (state.accountsBusy === "login") state.accountsBusy = false;
+          state.accountsStatusMsg = "";
+          if (sc.accountsData.loginStatus === "failed" && sc.accountsData.loginError) {
+            state.accountsErrorMsg = sc.accountsData.loginError;
+          }
+          renderAccountsModal();
+        }
+      }
+    } catch {
+      // 忽略单次轮询波动
+    }
+  }, 1500);
+}
+
 function closeAccountsModal() {
+  stopAccountLoginPolling();
+  state.accountsErrorMsg = "";
   el.accountsModal?.classList.remove("open");
 }
 
@@ -2146,6 +2299,17 @@ function renderAccountsModal() {
   }
   if (el.acctLoginHint) {
     el.acctLoginHint.style.display = loginInFlight ? "block" : "none";
+  }
+  if (el.acctBusyBanner && el.acctBusyText) {
+    if (state.accountsStatusMsg) {
+      el.acctBusyBanner.className = "acct-status-banner show";
+      el.acctBusyText.textContent = state.accountsStatusMsg;
+    } else if (state.accountsErrorMsg) {
+      el.acctBusyBanner.className = "acct-status-banner show err";
+      el.acctBusyText.textContent = state.accountsErrorMsg;
+    } else {
+      el.acctBusyBanner.className = "acct-status-banner";
+    }
   }
   if (el.acctToggleApiKeyBtn) {
     el.acctToggleApiKeyBtn.disabled = busy || loginInFlight;
@@ -2232,6 +2396,7 @@ function renderAccountsModal() {
 async function openAccountsModal() {
   closePopover();
   state.editingAccountId = null;
+  state.accountsErrorMsg = "";
   if (el.acctApiKeyForm) el.acctApiKeyForm.classList.remove("open");
   el.accountsModal?.classList.add("open");
   renderAccountsModal();
@@ -2241,17 +2406,28 @@ async function openAccountsModal() {
       name: "codex_app_accounts",
       arguments: { action: "list" },
     });
+    if (res?.structuredContent?.autoSwitchedFromLogin) {
+      applyServerSnapshot(res.structuredContent);
+      showToast(`已登录并切换账号${state.authStatus?.label ? `（${state.authStatus.label}）` : ""}`);
+      closeAccountsModal();
+      return;
+    }
     if (res?.structuredContent?.accountsData) {
       state.accountsData = res.structuredContent.accountsData;
+      if (state.accountsData.loginInFlight) {
+        startAccountLoginPolling();
+      }
       renderAccountsModal();
+      renderAccountFooter();
     }
   } catch (err) {
     if (isToolNotFoundError(err)) {
       state.backendNeedsReload = true;
-      showToast("后台服务尚未更新，请在插件管理中重载 codex-bridge");
+      state.accountsErrorMsg = "后台服务尚未更新，请在插件管理中重载 codex-bridge";
     } else {
-      showToast(err?.message || "读取账号列表失败");
+      state.accountsErrorMsg = err?.message || "读取账号列表失败";
     }
+    renderAccountsModal();
   }
 }
 
@@ -2489,45 +2665,50 @@ function openSlashPopover(anchorEl, filterQuery = "") {
 }
 
 function openThreadContextMenu(sessionId, anchorEl) {
+  const targetSession = state.sessions.find((s) => s.sessionId === sessionId);
+  const isOtherAccount = Boolean(targetSession?.isOtherAccount);
   state.menuSessionId = sessionId;
   renderSidebar();
   let confirmDelete = false;
+  const items = [
+    {
+      label: state.canMessageHost ? "交给 Antigravity 接力" : "复制接力上下文",
+      onSelect: () => triggerAntigravityHandover(sessionId, { copyOnly: !state.canMessageHost }),
+    },
+    {
+      label: "重命名",
+      onSelect: () => {
+        state.editingSessionId = sessionId;
+        renderSidebar();
+      },
+    },
+  ];
+  if (!isOtherAccount) {
+    items.push({
+      label: "分叉分支",
+      onSelect: () => performFork(sessionId),
+    });
+  }
+  items.push({ separator: true });
+  items.push({
+    label: "彻底删除",
+    danger: true,
+    onSelect: async (btn) => {
+      if (!confirmDelete) {
+        confirmDelete = true;
+        const lbl = btn.querySelector(".popover-item-label");
+        if (lbl) lbl.textContent = "再次点击确认删除";
+        return true;
+      }
+      await performDelete(sessionId);
+      return false;
+    },
+  });
   openPopover({
     key: `thread:${sessionId}`,
     anchorEl,
     preferUp: false,
-    items: [
-      {
-        label: state.canMessageHost ? "交给 Antigravity 接力" : "复制接力上下文",
-        onSelect: () => triggerAntigravityHandover(sessionId, { copyOnly: !state.canMessageHost }),
-      },
-      {
-        label: "重命名",
-        onSelect: () => {
-          state.editingSessionId = sessionId;
-          renderSidebar();
-        },
-      },
-      {
-        label: "分叉分支",
-        onSelect: () => performFork(sessionId),
-      },
-      { separator: true },
-      {
-        label: "彻底删除",
-        danger: true,
-        onSelect: async (btn) => {
-          if (!confirmDelete) {
-            confirmDelete = true;
-            const lbl = btn.querySelector(".popover-item-label");
-            if (lbl) lbl.textContent = "再次点击确认删除";
-            return true;
-          }
-          await performDelete(sessionId);
-          return false;
-        },
-      },
-    ],
+    items,
   });
 }
 
@@ -2626,6 +2807,9 @@ document.addEventListener("keydown", (e) => {
     if (el.settingsModal?.classList.contains("open")) {
       closeSettingsModal();
     }
+    if (el.accountsModal?.classList.contains("open") && !state.accountsBusy) {
+      closeAccountsModal();
+    }
     if (state.editingSessionId) {
       state.editingSessionId = null;
       renderSidebar();
@@ -2686,7 +2870,7 @@ el.addProjectInput.onkeydown = (e) => {
 
 function isToolNotFoundError(err) {
   const msg = String(err?.message || err || "");
-  return /not found|permission_denied/i.test(msg);
+  return /unknown tool|tool .* not found|method not found|permission_denied/i.test(msg);
 }
 
 async function refreshQuota({ forceRefresh = true, silent = false } = {}) {
@@ -2734,6 +2918,9 @@ async function refreshQuota({ forceRefresh = true, silent = false } = {}) {
   }
 }
 
+if (el.quotaSwitchAcctBtn) {
+  el.quotaSwitchAcctBtn.onclick = () => openAccountsModal();
+}
 if (el.quotaRefreshBtn) {
   el.quotaRefreshBtn.onclick = () => refreshQuota({ forceRefresh: true, silent: false });
 }
@@ -2847,6 +3034,17 @@ el.sidebarList.onclick = async (e) => {
     el.searchToggleBtn.classList.remove("active");
     const open = el.addProjectWrap.classList.toggle("open");
     if (open) el.addProjectInput.focus();
+    return;
+  }
+
+  const moreProjBtn = e.target.closest("[data-toggle-more-proj]");
+  if (moreProjBtn) {
+    const key = moreProjBtn.getAttribute("data-toggle-more-proj");
+    if (key) {
+      if (state.expandedProjectGroups.has(key)) state.expandedProjectGroups.delete(key);
+      else state.expandedProjectGroups.add(key);
+      renderSidebar();
+    }
     return;
   }
 
@@ -3081,6 +3279,8 @@ if (el.acctApiKeySaveBtn) {
       return;
     }
     state.accountsBusy = "apikey";
+    state.accountsStatusMsg = "正在验证 API Key 并重连 Codex…";
+    state.accountsErrorMsg = "";
     renderAccountsModal();
     try {
       const res = await app.callServerTool({
@@ -3095,37 +3295,59 @@ if (el.acctApiKeySaveBtn) {
       }
       showToast("已添加并切换到新 API Key 账号");
     } catch (err) {
-      showToast(err?.message || "添加 API Key 失败");
+      state.accountsErrorMsg = err?.message || "添加 API Key 失败";
+      showToast(state.accountsErrorMsg);
     } finally {
       state.accountsBusy = false;
+      state.accountsStatusMsg = "";
       renderAccountsModal();
+    }
+  };
+}
+if (el.acctApiKeyInput && el.acctApiKeySaveBtn) {
+  el.acctApiKeyInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      el.acctApiKeySaveBtn.click();
+    }
+  };
+}
+if (el.acctApiKeyAliasInput && el.acctApiKeySaveBtn) {
+  el.acctApiKeyAliasInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      el.acctApiKeySaveBtn.click();
     }
   };
 }
 if (el.acctLoginChatGptBtn) {
   el.acctLoginChatGptBtn.onclick = async () => {
     if (state.accountsBusy) return;
-    state.accountsBusy = "login";
+    state.accountsErrorMsg = "";
+    state.accountsStatusMsg = "正在启动浏览器登录…";
     renderAccountsModal();
     try {
       const res = await app.callServerTool({
         name: "codex_app_accounts",
         arguments: { action: "login_chatgpt", autoSwitch: true },
       });
-      if (res?.structuredContent) {
-        applyServerSnapshot(res.structuredContent);
+      if (res?.structuredContent?.accountsData) {
+        state.accountsData = res.structuredContent.accountsData;
       }
-      showToast(`已登录并切换账号${state.authStatus?.label ? `（${state.authStatus.label}）` : ""}`);
+      state.accountsStatusMsg = "";
+      startAccountLoginPolling();
+      renderAccountsModal();
     } catch (err) {
-      showToast(err?.message || "浏览器登录未完成");
-    } finally {
-      state.accountsBusy = false;
+      state.accountsStatusMsg = "";
+      state.accountsErrorMsg = err?.message || "启动浏览器登录失败";
+      showToast(state.accountsErrorMsg);
       renderAccountsModal();
     }
   };
 }
 if (el.acctCancelLoginBtn) {
   el.acctCancelLoginBtn.onclick = async () => {
+    stopAccountLoginPolling();
     try {
       const res = await app.callServerTool({
         name: "codex_app_accounts",
@@ -3138,6 +3360,7 @@ if (el.acctCancelLoginBtn) {
       // 忽略取消失败
     } finally {
       state.accountsBusy = false;
+      state.accountsStatusMsg = "";
       renderAccountsModal();
     }
   };
@@ -3146,6 +3369,8 @@ if (el.acctImportCcSwitchBtn) {
   el.acctImportCcSwitchBtn.onclick = async () => {
     if (state.accountsBusy) return;
     state.accountsBusy = "import";
+    state.accountsStatusMsg = "正在从 CC Switch 同步账号…";
+    state.accountsErrorMsg = "";
     renderAccountsModal();
     try {
       const res = await app.callServerTool({
@@ -3158,20 +3383,37 @@ if (el.acctImportCcSwitchBtn) {
       const n = res?.structuredContent?.importedCount ?? 0;
       showToast(n > 0 ? `已从 CC Switch 同步 ${n} 个账号` : "CC Switch 中暂无需要新增的账号");
     } catch (err) {
-      showToast(err?.message || "同步 CC Switch 失败");
+      state.accountsErrorMsg = err?.message || "同步 CC Switch 失败";
+      showToast(state.accountsErrorMsg);
     } finally {
       state.accountsBusy = false;
+      state.accountsStatusMsg = "";
       renderAccountsModal();
     }
   };
 }
 if (el.acctList) {
+  el.acctList.onkeydown = (e) => {
+    const input = e.target.closest("[data-acct-alias-input]");
+    if (!input) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      el.acctList.querySelector("[data-acct-alias-save]")?.click();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      state.editingAccountId = null;
+      renderAccountsModal();
+    }
+  };
   el.acctList.onclick = async (e) => {
     const switchBtn = e.target.closest("[data-acct-switch]");
     if (switchBtn && !state.accountsBusy) {
       const id = switchBtn.getAttribute("data-acct-switch");
       if (!id) return;
       state.accountsBusy = "switch";
+      state.accountsStatusMsg = "正在切换账号并重连 Codex、刷新模型与额度…";
+      state.accountsErrorMsg = "";
       renderAccountsModal();
       try {
         const res = await app.callServerTool({
@@ -3184,9 +3426,11 @@ if (el.acctList) {
         showToast(`已切换至 ${state.authStatus?.label || "新账号"}`);
         closeAccountsModal();
       } catch (err) {
-        showToast(err?.message || "切换账号失败");
+        state.accountsErrorMsg = err?.message || "切换账号失败";
+        showToast(state.accountsErrorMsg);
       } finally {
         state.accountsBusy = false;
+        state.accountsStatusMsg = "";
         renderAccountsModal();
       }
       return;
@@ -3681,7 +3925,8 @@ el.promptInput.oninput = () => {
 };
 
 async function submitPrompt(overrideText) {
-  const text = (typeof overrideText === "string" ? overrideText : el.promptInput.value).trim();
+  const rawInputVal = typeof overrideText === "string" ? "" : el.promptInput.value;
+  const text = (typeof overrideText === "string" ? overrideText : rawInputVal).trim();
   const imgs = typeof overrideText === "string" ? [] : [...state.pendingImages];
   if (!text && imgs.length === 0) return;
   if (!state.connected) {
@@ -3737,7 +3982,10 @@ async function submitPrompt(overrideText) {
           },
         });
         targetId = created?.structuredContent?.session?.sessionId || null;
-        state.draftingNew = false;
+        if (targetId) {
+          state.activeSessionId = targetId;
+          state.draftingNew = false;
+        }
       }
       const res = await app.callServerTool({
         name: "codex_send_prompt",
@@ -3764,6 +4012,10 @@ async function submitPrompt(overrideText) {
     state.optimisticUserText = null;
     state.optimisticImages = [];
     state.runStartedAt = null;
+    if (typeof overrideText !== "string" && rawInputVal && !el.promptInput.value) {
+      el.promptInput.value = rawInputVal;
+      autoResizePrompt();
+    }
     updateRunTimer();
     renderTimeline();
     showToast(err?.message || "发送失败");
@@ -3899,9 +4151,18 @@ async function triggerAntigravityHandover(sessionId, { copyOnly = false } = {}) 
     const wt = handover?.worktree;
     const currentAcct = handover?.currentAccountLabel || state.authStatus?.label || "当前账号";
     const errNote = handover?.lastError || fallbackSession?.lastError || "";
+    const isSameAcctQuotaHit = Boolean(
+      !handover?.isOtherAccount &&
+        !fallbackSession?.isOtherAccount &&
+        /usage limit|quota|rate limit|insufficient_quota|upgrade to pro/i.test(errNote),
+    );
+
+    const actionInstruction = isSameAcctQuotaHit
+      ? `请先调用 \`codex_prepare_handover({ sessionId: "${targetId}" })\` 提取完整目标与进度，再调用 \`codex_list_accounts\` 检查是否有其他剩余额度充足的 Codex 账号；若有可用账号可先 \`codex_switch_account\` 切号并新建 Codex 会话续跑，若所有 Codex 账号额度都不足，则由 Antigravity 直接接管工作区代码修改与验证，不要在当前已耗尽额度的账号下重复重建空转。`
+      : `请调用 \`codex_prepare_handover({ sessionId: "${targetId}" })\` 提取完整原始目标、近期进展与改动文件，核对工作区状态后，在当前账号下新建会话（\`codex_start_session\` + \`codex_send_prompt\`）继续推进未完成部分，并挂起后台监听。`;
 
     const relayMsg = [
-      `[Codex 跨账号接力请求] 请由 Antigravity 主导接力继续以下未完成任务：`,
+      `[Codex ${isSameAcctQuotaHit ? "额度受限" : "跨账号"}接力请求] 请由 Antigravity 主导接力继续以下未完成任务：`,
       `- 原会话 ID：${targetId}`,
       `- 任务标题：${title}`,
       cwd ? `- 工作区：${cwd}` : null,
@@ -3909,7 +4170,7 @@ async function triggerAntigravityHandover(sessionId, { copyOnly = false } = {}) 
       `- 当前活跃账号：${currentAcct}`,
       errNote ? `- 原中断/报错原因：${errNote}` : null,
       ``,
-      `请调用 \`codex_prepare_handover({ sessionId: "${targetId}" })\` 提取完整原始目标、近期进展与改动文件，核对工作区状态后，在当前账号下新建会话（\`codex_start_session\` + \`codex_send_prompt\`）继续推进未完成部分，并挂起后台监听。`,
+      actionInstruction,
     ]
       .filter((line) => line !== null)
       .join("\n");

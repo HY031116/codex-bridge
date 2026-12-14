@@ -1003,12 +1003,37 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     async ({ action, id, alias, apiKey, autoSwitch = true }) => {
       const ws = await resolveWorkspaceContext();
       if (action === "list") {
-        const accountsData = await activeBridge.listManagedAccounts();
-        return okResult("ok", { accountsData });
+        const res = await activeBridge.listManagedAccounts({ cwd: ws.defaultCwd });
+        if (res.autoSwitchedFromLogin) {
+          const list = await activeBridge.listSessions({ includeRemote: true });
+          const targetId = list.activeSessionId;
+          const session = targetId
+            ? await activeBridge.getSessionSnapshot(targetId, { maxTimelineItems: 160, hydrate: false })
+            : null;
+          return okResult("ok", {
+            ...ws,
+            ...list,
+            ...activeBridge.getRuntimeMeta(),
+            defaultConfigOptions: res.reconnected?.configOptions || activeBridge.cachedConfigOptions,
+            session,
+            autoSwitchedFromLogin: true,
+            switchedAccount: res.switched || null,
+            accountsData: {
+              currentAccountKey: res.currentAccountKey,
+              hasCcSwitch: res.hasCcSwitch,
+              loginInFlight: res.loginInFlight,
+              loginStatus: res.loginStatus,
+              loginError: res.loginError,
+              loginLastAccount: res.loginLastAccount,
+              accounts: res.accounts,
+            },
+          });
+        }
+        return okResult("ok", { accountsData: res });
       }
       if (action === "cancel_login") {
         const cancelRes = activeBridge.cancelManagedLogin();
-        const accountsData = await activeBridge.listManagedAccounts();
+        const accountsData = await activeBridge.listManagedAccounts({ cwd: ws.defaultCwd });
         return okResult("ok", { ...cancelRes, accountsData });
       }
       if (action === "import_cc_switch") {
@@ -1019,6 +1044,9 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
             currentAccountKey: res.currentAccountKey,
             hasCcSwitch: res.hasCcSwitch,
             loginInFlight: res.loginInFlight,
+            loginStatus: res.loginStatus,
+            loginError: res.loginError,
+            loginLastAccount: res.loginLastAccount,
             accounts: res.accounts,
           },
         });
@@ -1030,6 +1058,9 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
             currentAccountKey: res.currentAccountKey,
             hasCcSwitch: res.hasCcSwitch,
             loginInFlight: res.loginInFlight,
+            loginStatus: res.loginStatus,
+            loginError: res.loginError,
+            loginLastAccount: res.loginLastAccount,
             accounts: res.accounts,
           },
         });
@@ -1041,21 +1072,22 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
             currentAccountKey: res.currentAccountKey,
             hasCcSwitch: res.hasCcSwitch,
             loginInFlight: res.loginInFlight,
+            loginStatus: res.loginStatus,
+            loginError: res.loginError,
+            loginLastAccount: res.loginLastAccount,
             accounts: res.accounts,
           },
         });
       }
 
+      if (action === "login_chatgpt") {
+        const startRes = await activeBridge.startManagedChatGptLogin({ alias, autoSwitch });
+        return okResult("ok", startRes);
+      }
+
       let actionResult;
       if (action === "switch") {
         actionResult = await activeBridge.switchManagedAccount({ id, cwd: ws.defaultCwd });
-      } else if (action === "login_chatgpt") {
-        actionResult = await activeBridge.loginManagedAccount({
-          mode: "chatgpt",
-          alias,
-          autoSwitch,
-          cwd: ws.defaultCwd,
-        });
       } else if (action === "add_api_key") {
         actionResult = await activeBridge.loginManagedAccount({
           mode: "api_key",
@@ -1071,7 +1103,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       const session = targetId
         ? await activeBridge.getSessionSnapshot(targetId, {
             maxTimelineItems: 160,
-            hydrate: Boolean(targetId),
+            hydrate: false,
           })
         : null;
       const runtimeMeta = activeBridge.getRuntimeMeta();
@@ -1085,6 +1117,9 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           currentAccountKey: actionResult.currentAccountKey,
           hasCcSwitch: actionResult.hasCcSwitch,
           loginInFlight: actionResult.loginInFlight,
+          loginStatus: actionResult.loginStatus,
+          loginError: actionResult.loginError,
+          loginLastAccount: actionResult.loginLastAccount,
           accounts: actionResult.accounts,
         },
       });

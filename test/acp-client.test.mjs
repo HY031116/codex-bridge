@@ -1061,3 +1061,76 @@ test("CodexAcpBridge 审批默认附带 10s 委托时间窗且支持 holdPermiss
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("listSessions 发现远端会话时优先采用 rollout 原始归属账号且识别后台委托防重标记", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-remote-meta-"));
+  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-remote-home-"));
+  try {
+    const sessOtherId = "sess_remote_other_acct";
+    const sessDir = path.join(codexHome, "sessions", "2026", "12", "14");
+    await fs.mkdir(sessDir, { recursive: true });
+    await fs.writeFile(
+      path.join(sessDir, `rollout-2026-12-14T10-00-00-${sessOtherId}.jsonl`),
+      `${JSON.stringify({
+        type: "session_meta",
+        payload: {
+          id: sessOtherId,
+          cwd: process.cwd(),
+          creator_account_id: "acct-owner-A",
+          account_scoped: true,
+        },
+      })}\n`,
+      "utf-8",
+    );
+    await fs.writeFile(
+      path.join(codexHome, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "acct-current-B" } }),
+      "utf-8",
+    );
+
+    const createStream = () => {
+      const clientToAgent = new TransformStream();
+      const agentToClient = new TransformStream();
+      const mockAgent = createAcpAgent({ name: "mock-remote-meta" });
+      mockAgent.onRequest(AGENT_METHODS.initialize, async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentInfo: { name: "mock-codex", version: "1.0.0" },
+        agentCapabilities: {},
+      }));
+      mockAgent.onRequest("authentication/status", undefined, async () => ({
+        type: "chat-gpt",
+        email: "b@example.com",
+      }));
+      mockAgent.onRequest(AGENT_METHODS.session_list, async () => ({
+        sessions: [{ sessionId: sessOtherId, title: "旧账号残留", cwd: process.cwd() }],
+      }));
+      const conn = mockAgent.connect({
+        readable: clientToAgent.readable,
+        writable: agentToClient.writable,
+      });
+      return {
+        stream: { readable: agentToClient.readable, writable: clientToAgent.writable },
+        dispose: () => conn.close(),
+      };
+    };
+
+    const bridge = new CodexAcpBridge({
+      dataDir,
+      codexHome,
+      defaultCwd: process.cwd(),
+      createStream,
+    });
+    try {
+      await bridge.getAuthStatus({ refresh: true });
+      const list = await bridge.listSessions({ includeRemote: true });
+      const remoteRow = list.sessions.find((s) => s.sessionId === sessOtherId);
+      assert.equal(remoteRow.accountId, "acct-owner-A");
+      assert.equal(remoteRow.isOtherAccount, true);
+    } finally {
+      await bridge.close();
+    }
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+    await fs.rm(codexHome, { recursive: true, force: true });
+  }
+});

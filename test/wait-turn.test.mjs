@@ -352,6 +352,10 @@ test("wait-turn.mjs 支持审批宽限期（未到期不打扰，到期自动输
     assert.match(delegatedRes.stdout, /\[Codex 审批超时委托\]/);
     assert.match(delegatedRes.stdout, /npm run build:ui/);
     assert.match(delegatedRes.stdout, /--skip-permission "perm_g2"/);
+
+    // 到期触发委托后应落盘防重标记，避免前端与后台双发通知
+    const watchFilesAfterDelegate = await fs.readdir(path.join(dataDir, "watches"));
+    assert.equal(watchFilesAfterDelegate.includes("delegated_perm_g2.json"), true);
   } finally {
     await fs.rm(dataDir, { recursive: true, force: true });
   }

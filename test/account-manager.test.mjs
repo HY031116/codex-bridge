@@ -14,7 +14,7 @@ import {
   decodeJwtDisplayClaims,
   extractAccountMetaFromAuthSnapshot,
 } from "../server/account-manager.mjs";
-import { CodexAcpBridge } from "../server/acp-client.mjs";
+import { CodexAcpBridge, readDiskAuthFingerprint } from "../server/acp-client.mjs";
 
 function makeFakeJwt(payload) {
   const hdr = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
@@ -252,6 +252,33 @@ test("CodexAcpBridge.switchManagedAccount 切换账号并自动重启连接刷�
       assert.equal(list.currentAccountId, "uuid-B");
       assert.equal(list.otherAccountCount, 1);
       assert.equal(list.activeSessionId, null);
+
+      // 桌面端遗留的 .codex-global-state.json（旧 accountId=uuid-A）不应覆盖 auth.json 的指纹引发误报切号
+      await fs.writeFile(
+        path.join(codexHome, ".codex-global-state.json"),
+        JSON.stringify({
+          "electron-renderer-content-owner": "owner1",
+          "electron-owner-atoms:owner1": {
+            "local-document-identity": { accountId: "uuid-A" },
+          },
+        }),
+        "utf-8",
+      );
+      bridge.connectedAuthFingerprint = readDiskAuthFingerprint(codexHome)?.fingerprint || null;
+      assert.equal(bridge._hasDiskAuthChanged(), false);
+
+      // API Key 切换后 readDiskAuthFingerprint 应生成与 AccountManager 一致的 apikey:<hash> 标识
+      const apiMeta = extractAccountMetaFromAuthSnapshot({
+        auth_mode: "apikey",
+        OPENAI_API_KEY: "sk-demo-key-987654321",
+      });
+      await fs.writeFile(
+        path.join(codexHome, "auth.json"),
+        JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-demo-key-987654321" }),
+        "utf-8",
+      );
+      const apiFp = readDiskAuthFingerprint(codexHome);
+      assert.equal(apiFp?.accountId, apiMeta?.accountId);
     } finally {
       await bridge.close();
     }

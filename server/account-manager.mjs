@@ -132,6 +132,11 @@ export class AccountManager {
     this.accounts = new Map();
     this.activeLoginChild = null;
     this.loginInFlight = false;
+    this.loginStatus = "idle";
+    this.loginError = null;
+    this.loginLastAccount = null;
+    this.pendingAutoSwitchId = null;
+    this.loginAutoSwitch = true;
   }
 
   getVaultPath() {
@@ -279,6 +284,9 @@ export class AccountManager {
       currentAccountKey: currentId,
       hasCcSwitch: this.hasCcSwitchSource(),
       loginInFlight: this.loginInFlight,
+      loginStatus: this.loginStatus,
+      loginError: this.loginError,
+      loginLastAccount: this.loginLastAccount,
       accounts: items,
     };
   }
@@ -313,6 +321,58 @@ export class AccountManager {
   }
 
   /**
+   * 为临时隔离 CODEX_HOME 写入最小 config.toml，强制凭据保存到文件而非系统 keyring。
+   */
+  async _prepareIsolatedLoginHome(tmpHome) {
+    await fsp.writeFile(
+      path.join(tmpHome, "config.toml"),
+      'cli_auth_credentials_store = "file"\n',
+      "utf-8",
+    );
+  }
+
+  /**
+   * 提取异步登录完成后的待自动切换账号 ID（消费一次即清空）。
+   */
+  consumePendingAutoSwitchId() {
+    const id = this.pendingAutoSwitchId;
+    this.pendingAutoSwitchId = null;
+    return id || null;
+  }
+
+  /**
+   * 非阻塞启动官方 `codex login` 浏览器 OAuth 登录，避免宿主 MCP RPC 超时导致前端失联。
+   */
+  async startChatGptLogin({ alias = "", autoSwitch = true, timeoutMs = 180_000 } = {}) {
+    await this.load();
+    if (this.loginInFlight) {
+      return { started: false, alreadyRunning: true };
+    }
+    this.loginStatus = "running";
+    this.loginError = null;
+    this.loginLastAccount = null;
+    this.pendingAutoSwitchId = null;
+    this.loginAutoSwitch = Boolean(autoSwitch);
+
+    void this.addAccountWithChatGptLogin({ alias, timeoutMs })
+      .then((added) => {
+        this.loginStatus = "succeeded";
+        this.loginLastAccount = added;
+        if (this.loginAutoSwitch && added?.id) {
+          this.pendingAutoSwitchId = added.id;
+        }
+      })
+      .catch((err) => {
+        if (this.loginStatus !== "cancelled") {
+          this.loginStatus = "failed";
+          this.loginError = err?.message || String(err);
+        }
+      });
+
+    return { started: true, loginInFlight: true };
+  }
+
+  /**
    * 在隔离临时目录中执行官方 `codex login`（浏览器 OAuth 登录），成功后保存新账号快照，不打断当前工作区会话。
    */
   async addAccountWithChatGptLogin({ alias = "", timeoutMs = 180_000 } = {}) {
@@ -326,7 +386,10 @@ export class AccountManager {
     }
 
     const tmpHome = await fsp.mkdtemp(path.join(os.tmpdir(), "codex-bridge-login-"));
+    await this._prepareIsolatedLoginHome(tmpHome);
     this.loginInFlight = true;
+    this.loginStatus = "running";
+    this.loginError = null;
     try {
       await new Promise((resolve, reject) => {
         let stderr = "";
@@ -415,7 +478,10 @@ export class AccountManager {
    * 取消正在等待的浏览器 OAuth 登录子进程。
    */
   cancelActiveLogin() {
+    this.pendingAutoSwitchId = null;
     if (this.activeLoginChild && !this.activeLoginChild.killed) {
+      this.loginStatus = "cancelled";
+      this.loginError = null;
       try {
         this.activeLoginChild.kill();
       } catch {
@@ -426,6 +492,9 @@ export class AccountManager {
       return { cancelled: true };
     }
     this.loginInFlight = false;
+    if (this.loginStatus === "running") {
+      this.loginStatus = "cancelled";
+    }
     return { cancelled: false };
   }
 
@@ -444,6 +513,7 @@ export class AccountManager {
     if (codexExe && fs.existsSync(codexExe)) {
       const tmpHome = await fsp.mkdtemp(path.join(os.tmpdir(), "codex-bridge-apikey-"));
       try {
+        await this._prepareIsolatedLoginHome(tmpHome);
         await new Promise((resolve, reject) => {
           let stderr = "";
           const child = spawn(codexExe, ["login", "--with-api-key"], {
