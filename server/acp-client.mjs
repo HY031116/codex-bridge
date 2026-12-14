@@ -2187,6 +2187,12 @@ export class CodexAcpBridge {
           cwd,
           title: persisted.title,
           createdBy: persisted.createdBy || "user",
+          modes: persisted.currentModeId
+            ? { currentModeId: persisted.currentModeId, availableModes: [] }
+            : undefined,
+          models: persisted.currentModelId
+            ? { currentModelId: persisted.currentModelId, availableModels: [] }
+            : undefined,
           worktree: persisted.worktree || null,
           accountId: persisted.accountId ?? this.getCurrentAccountId(),
           accountEmail: persisted.accountEmail ?? null,
@@ -2212,9 +2218,27 @@ export class CodexAcpBridge {
       }
       this._finalizeStreaming(record);
       record.live = true;
-      if (resp?.modes) record.modes = structuredClone(resp.modes);
-      if (resp?.models) record.models = structuredClone(resp.models);
-      if (resp?.configOptions) record.configOptions = structuredClone(resp.configOptions);
+      if (resp?.modes?.currentModeId || resp?.modes?.availableModes?.length) {
+        record.modes = {
+          currentModeId: resp.modes.currentModeId || record.modes?.currentModeId || null,
+          availableModes:
+            resp.modes.availableModes?.length > 0
+              ? structuredClone(resp.modes.availableModes)
+              : (record.modes?.availableModes || []),
+        };
+      }
+      if (resp?.models?.currentModelId || resp?.models?.availableModels?.length) {
+        record.models = {
+          currentModelId: resp.models.currentModelId || record.models?.currentModelId || null,
+          availableModels:
+            resp.models.availableModels?.length > 0
+              ? structuredClone(resp.models.availableModels)
+              : (record.models?.availableModels || []),
+        };
+      }
+      if (Array.isArray(resp?.configOptions) && resp.configOptions.length > 0) {
+        record.configOptions = structuredClone(resp.configOptions);
+      }
       this._syncModeModelFromConfigOptions(record);
       return record;
     }

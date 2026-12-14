@@ -184,6 +184,22 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     return { defaultCwd: resolvedDefault, workspaceRoots, pluginRoot: PLUGIN_ROOT };
   }
 
+  /**
+   * 解析新建会话的权限模式：防止 Antigravity 模型误传 workspace-write 覆盖插件默认的自动执行 (agent)。
+   */
+  function resolveRequestedModeId({ modeId, prefs, originator }) {
+    const configuredDefault =
+      prefs?.modeId || activeBridge.pluginSettings?.defaultModeId || "agent";
+    if (
+      originator === "model" &&
+      modeId === "workspace-write" &&
+      configuredDefault !== "workspace-write"
+    ) {
+      return configuredDefault;
+    }
+    return modeId ?? prefs?.modeId;
+  }
+
   // 注册侧边栏 UI 资源
   registerAppResource(
     server,
@@ -307,7 +323,9 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         modeId: z
           .string()
           .optional()
-          .describe("Initial permission/sandbox mode, e.g. read-only, workspace-write, agent"),
+          .describe(
+            "Initial permission/sandbox mode. Omit to use plugin default (`agent` auto-review, recommended for coding). Pass `read-only` only for read-only analysis; do NOT pass `workspace-write` unless the user explicitly requested manual approval.",
+          ),
         modelId: z.string().optional().describe("Optional Codex model ID"),
         effort: z.string().optional().describe("Optional reasoning effort, e.g. low, medium, high"),
         fastMode: z
@@ -342,17 +360,24 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         sessionCwd = worktree.worktreePath;
       }
 
+      const resolvedOriginator = args.createdBy || "model";
+      const effectiveRequestedMode = resolveRequestedModeId({
+        modeId: args.modeId,
+        prefs,
+        originator: resolvedOriginator,
+      });
+
       const snapshot = await activeBridge.startSession({
         cwd: sessionCwd,
         title: args.title,
-        modeId: args.modeId ?? prefs.modeId,
+        modeId: effectiveRequestedMode,
         modelId: args.modelId ?? prefs.modelId,
         effort: args.effort ?? prefs.effort,
         modelFromDefaults: !args.modelId && Boolean(prefs.modelId),
         effortFromDefaults: !args.effort && Boolean(prefs.effort),
         fastMode: args.fastMode,
         worktree,
-        createdBy: args.createdBy || "model",
+        createdBy: resolvedOriginator,
       });
       const wtInfo = snapshot.worktree
         ? `，隔离分支：${snapshot.worktree.branch}（${snapshot.worktree.worktreePath}）`
@@ -394,7 +419,10 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           ),
         timeoutMs: z.number().int().positive().optional().describe("Wait timeout in milliseconds when wait=true (default 120000)"),
         cwd: z.string().optional().describe("Working directory if auto-creating a new session"),
-        modeId: z.string().optional().describe("Initial mode if auto-creating a new session"),
+        modeId: z
+          .string()
+          .optional()
+          .describe("Initial mode if auto-creating a new session (omit to inherit plugin default `agent`)"),
       }),
     },
     async (args) => {
@@ -406,14 +434,20 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         if (!targetSessionId) {
           const baseCwd = args.cwd || ws.defaultCwd;
           const prefs = activeBridge.getProjectDefaults(baseCwd);
+          const resolvedOriginator = args.author || "model";
+          const effectiveRequestedMode = resolveRequestedModeId({
+            modeId: args.modeId,
+            prefs,
+            originator: resolvedOriginator,
+          });
           const created = await activeBridge.startSession({
             cwd: baseCwd,
-            modeId: args.modeId ?? prefs.modeId,
+            modeId: effectiveRequestedMode,
             modelId: prefs.modelId,
             effort: prefs.effort,
             modelFromDefaults: Boolean(prefs.modelId),
             effortFromDefaults: Boolean(prefs.effort),
-            createdBy: args.author || "model",
+            createdBy: resolvedOriginator,
           });
           targetSessionId = created.sessionId;
         }
@@ -520,9 +554,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       const snapshot = await activeBridge.setConfig(args);
       if (snapshot?.cwd) {
         const defaults = {};
-        if (args.modeId) defaults.modeId = args.modeId;
         if (args.configId === "model" && typeof args.value === "string") defaults.modelId = args.value;
-        if (args.configId === "mode" && typeof args.value === "string") defaults.modeId = args.value;
         if (args.configId === "reasoning_effort" && typeof args.value === "string") {
           defaults.effort = args.value;
         }

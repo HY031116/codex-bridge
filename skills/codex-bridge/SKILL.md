@@ -27,7 +27,8 @@ description: Use when collaborating with OpenAI Codex or when the user asks to o
   - `--mode any`：任一会话完成或触发审批即刻唤醒（适合流水线接力）；
   - `--mode all`：任一会话触发审批立即唤醒，否则等所有会话全部完成后汇总返回。
 
-### 3. 读写分离与 Git Worktree 隔离（防并发冲突）
+### 3. 读写分离、默认权限与 Git Worktree 隔离（防并发冲突）
+- **默认沿用自动执行（`agent`）**：写入类任务调用 `codex_start_session` 时**不要传 `modeId: "workspace-write"`**（保持省略即可自动沿用插件设置的 `agent` 自动安全审查模式；除非用户明确要求每步确认才使用 `workspace-write`）。
 - **只读审查/分析**：创建或切换会话为 `modeId: "read-only"`，与主 Agent 零冲突并行工作。
 - **双写并发（避免互相覆盖代码）**：当主 Agent 也要修改当前仓库时，调用 `codex_start_session` 并传入 `isolateWorktree: true`（可选 `worktreeBranch`），为 Codex 自动开辟独立的临时 Git Worktree 分支。
 - **验收与清理**：Codex 完成后，调用 `codex_worktree(sessionId, action: "status")` 检视 diff 与提交；合并或采纳完毕后，调用 `codex_worktree(sessionId, action: "cleanup", deleteBranch: true)` 释放临时目录。

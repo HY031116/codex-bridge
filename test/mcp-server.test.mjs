@@ -60,7 +60,11 @@ function createMockStreamFactory() {
       sessionId: "sess_mcp_1",
       modes: {
         currentModeId: "workspace-write",
-        availableModes: [{ id: "workspace-write", name: "Workspace Write" }],
+        availableModes: [
+          { id: "workspace-write", name: "Workspace Write" },
+          { id: "agent", name: "Auto review" },
+          { id: "read-only", name: "Read-only" },
+        ],
       },
       models: {
         currentModelId: "gpt-5.3-codex",
@@ -68,6 +72,7 @@ function createMockStreamFactory() {
       },
       configOptions: [],
     }));
+    mockAgent.onRequest(AGENT_METHODS.session_set_mode, async () => ({}));
     mockAgent.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
       const promptText = ctx.params.prompt.map((b) => b.text).join("");
       await ctx.client.notify(CLIENT_METHODS.session_update, {
@@ -270,6 +275,30 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
         arguments: { action: "list" },
       });
       assert.equal(Array.isArray(appAccts.structuredContent.accountsData.accounts), true);
+
+      // 验证模型侧误传 modeId="workspace-write" 时仍保持插件默认 agent，而用户侧明确指定与只读仍生效
+      const modelStart = await client.callTool({
+        name: "codex_start_session",
+        arguments: { cwd: expectedWs, title: "防降级测试", modeId: "workspace-write" },
+      });
+      assert.equal(modelStart.structuredContent.session.modes.currentModeId, "agent");
+
+      const modelReadOnly = await client.callTool({
+        name: "codex_start_session",
+        arguments: { cwd: expectedWs, title: "只读测试", modeId: "read-only" },
+      });
+      assert.equal(modelReadOnly.structuredContent.session.modes.currentModeId, "read-only");
+
+      const userManual = await client.callTool({
+        name: "codex_start_session",
+        arguments: {
+          cwd: expectedWs,
+          title: "用户手选确认",
+          modeId: "workspace-write",
+          createdBy: "user",
+        },
+      });
+      assert.equal(userManual.structuredContent.session.modes.currentModeId, "workspace-write");
     } finally {
       await bridge.close();
       await client.close();
