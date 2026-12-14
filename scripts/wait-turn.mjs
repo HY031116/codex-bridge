@@ -89,21 +89,44 @@ function readEvent(filePath) {
   }
 }
 
+function getActivePendingPermissions(evt, skipPermissions = new Set()) {
+  const perms = Array.isArray(evt?.pendingPermissions) ? evt.pendingPermissions : [];
+  if (skipPermissions.size === 0) return perms;
+  return perms.filter((p) => !p?.permissionId || !skipPermissions.has(p.permissionId));
+}
+
+/**
+ * 计算审批宽限倒计时剩余毫秒数；若已有到期或无需等待的审批则返回 0，仍在宽限期内则返回正数毫秒。
+ */
+function getPermissionGraceRemainingMs(evt, skipPermissions = new Set(), now = Date.now()) {
+  if (!evt || evt.status !== "waiting_permission") return 0;
+  const activePerms = getActivePendingPermissions(evt, skipPermissions);
+  if (activePerms.length === 0) return 0;
+  let minRemaining = Infinity;
+  for (const p of activePerms) {
+    if (p?.holdAutoDelegate || !Number.isFinite(p?.delegateAt) || p.delegateAt <= now) {
+      return 0;
+    }
+    minRemaining = Math.min(minRemaining, p.delegateAt - now);
+  }
+  return Number.isFinite(minRemaining) ? Math.max(0, minRemaining) : 0;
+}
+
 /**
  * 判断事件是否已到达可唤醒主 Agent 的终态或中断态。
  */
-function isReadyEvent(evt, expectedTurnId, skipPermissions = new Set()) {
+function isReadyEvent(evt, expectedTurnId, skipPermissions = new Set(), now = Date.now()) {
   if (!evt || !TERMINAL_STATUSES.has(evt.status)) return false;
   if (expectedTurnId && evt.turnId && evt.turnId !== expectedTurnId) {
     return false;
   }
-  // 若该条 waiting_permission 已被通知并显式跳过，则继续等待后续完成或下一条新审批
-  if (evt.status === "waiting_permission" && skipPermissions.size > 0) {
-    const perms = Array.isArray(evt.pendingPermissions) ? evt.pendingPermissions : [];
-    if (
-      perms.length > 0 &&
-      perms.every((p) => p?.permissionId && skipPermissions.has(p.permissionId))
-    ) {
+  if (evt.status === "waiting_permission") {
+    const activePerms = getActivePendingPermissions(evt, skipPermissions);
+    if (activePerms.length === 0) {
+      return false;
+    }
+    // 审批处于用户处理宽限期内（如 10s 倒计时）时先不唤醒主对话，等超时后再委托 Antigravity
+    if (getPermissionGraceRemainingMs(evt, skipPermissions, now) > 0) {
       return false;
     }
   }
@@ -156,7 +179,16 @@ function formatEventReport(events, timedOut = false, opts = null) {
 
     if (evt.status === "waiting_permission") {
       const perms = Array.isArray(evt.pendingPermissions) ? evt.pendingPermissions : [];
-      lines.push("待审批请求:");
+      const activePerms = getActivePendingPermissions(evt, opts?.skipPermissions || new Set());
+      const now = Date.now();
+      const isAutoDelegated = activePerms.some(
+        (p) =>
+          !p?.holdAutoDelegate &&
+          Number(p?.delegateAfterMs) > 0 &&
+          Number.isFinite(p?.delegateAt) &&
+          now >= p.delegateAt,
+      );
+      lines.push(isAutoDelegated ? "[Codex 审批超时委托] 待审批请求:" : "待审批请求:");
       if (perms.length === 0) {
         lines.push("- 会话处于等待审批状态，请调用 codex_get_session 查看详情。");
       } else {
@@ -164,16 +196,32 @@ function formatEventReport(events, timedOut = false, opts = null) {
           const optText = (p.options || [])
             .map((o) => `${o.optionId || o.id}(${o.name || o.kind || ""})`)
             .join(", ");
+          const rawInput = p.toolCall?.rawInput;
+          const cmdOrPath =
+            rawInput && typeof rawInput === "object"
+              ? rawInput.command || rawInput.cmd || rawInput.path || rawInput.file_path || ""
+              : typeof rawInput === "string"
+                ? rawInput
+                : "";
+          const detailSuffix = cmdOrPath ? ` | 目标: ${String(cmdOrPath).slice(0, 240)}` : "";
           lines.push(
-            `- [${p.permissionId}] ${p.toolCall?.title || p.toolCall?.kind || "敏感操作"}${optText ? ` | 可选项: ${optText}` : ""}`,
+            `- [${p.permissionId}] ${p.toolCall?.title || p.toolCall?.kind || "敏感操作"}${detailSuffix}${optText ? ` | 可选项: ${optText}` : ""}`,
           );
         }
       }
       const permIds = perms.map((p) => p.permissionId).filter(Boolean);
       const resumeCmd = opts ? buildResumeWaitCommand(opts, permIds) : "";
-      lines.push(
-        "请向用户展示审批说明；无论用户可能在侧边栏直接点放行还是回复确认，请立刻在后台启动以下续听命令（防止侧边栏放行后失联）：",
-      );
+      if (isAutoDelegated) {
+        lines.push(
+          "用户在倒计时内未手动处理，现已自动委托给 Antigravity 代理审批：",
+          "1. 若属于常规安全开发操作（读写工作区文件、编译、跑测试、只读检查等），请直接调用 `codex_respond_permission` 批准放行（优先选择 `allow_once`），并立刻在后台重新挂起 `wait-turn.mjs` 继续等待任务完成；",
+          "2. 若涉及不可逆删除、强推 Git 或访问敏感凭据等高危操作，请勿私自放行，向用户告警并在后台挂起下方续听命令：",
+        );
+      } else {
+        lines.push(
+          "请向用户展示审批说明；无论用户可能在侧边栏直接点放行还是回复确认，请立刻在后台启动以下续听命令（防止侧边栏放行后失联）：",
+        );
+      }
       if (resumeCmd) lines.push(resumeCmd);
     } else if (evt.status === "completed") {
       const summary = evt.summary || {};
@@ -251,6 +299,7 @@ let finished = false;
 let watcher = null;
 let pollTimer = null;
 let timeoutTimer = null;
+let graceTimer = null;
 
 function cleanupWatchLock() {
   try {
@@ -281,6 +330,7 @@ function finish(events, timedOut = false) {
   }
   if (pollTimer) clearInterval(pollTimer);
   if (timeoutTimer) clearTimeout(timeoutTimer);
+  if (graceTimer) clearTimeout(graceTimer);
   cleanupWatchLock();
 
   if (opts.jsonOutput) {
@@ -293,15 +343,20 @@ function finish(events, timedOut = false) {
 
 function check() {
   if (finished) return;
+  if (graceTimer) {
+    clearTimeout(graceTimer);
+    graceTimer = null;
+  }
+  const now = Date.now();
   const snapshots = targets.map((t) => ({
     sessionId: t.sessionId,
     event: readEvent(t.filePath),
   }));
 
-  // 任何会话触发未跳过的新 waiting_permission 时立刻唤醒，避免多任务等待死锁
+  // 任何会话触发未跳过且已过宽限期的 waiting_permission 时立刻唤醒，避免多任务等待死锁
   const waiting = snapshots.find(
     (s) =>
-      isReadyEvent(s.event, expectedTurn, opts.skipPermissions) &&
+      isReadyEvent(s.event, expectedTurn, opts.skipPermissions, now) &&
       s.event.status === "waiting_permission",
   );
   if (waiting) {
@@ -311,18 +366,31 @@ function check() {
   }
 
   if (opts.mode === "any") {
-    const hit = snapshots.find((s) => isReadyEvent(s.event, expectedTurn, opts.skipPermissions));
+    const hit = snapshots.find((s) => isReadyEvent(s.event, expectedTurn, opts.skipPermissions, now));
     if (hit) {
       finish([hit.event], false);
+      return;
     }
   } else {
-    const allDone = snapshots.every((s) => isReadyEvent(s.event, expectedTurn, opts.skipPermissions));
+    const allDone = snapshots.every((s) => isReadyEvent(s.event, expectedTurn, opts.skipPermissions, now));
     if (allDone) {
       finish(
         snapshots.map((s) => s.event),
         false,
       );
+      return;
     }
+  }
+
+  // 若存在处于审批宽限期（如 10s 倒计时）的事件，精准预约到期后再检查一次
+  let nextGraceMs = Infinity;
+  for (const s of snapshots) {
+    if (expectedTurn && s.event?.turnId && s.event.turnId !== expectedTurn) continue;
+    const rem = getPermissionGraceRemainingMs(s.event, opts.skipPermissions, now);
+    if (rem > 0) nextGraceMs = Math.min(nextGraceMs, rem);
+  }
+  if (Number.isFinite(nextGraceMs) && nextGraceMs > 0) {
+    graceTimer = setTimeout(check, nextGraceMs + 40);
   }
 }
 

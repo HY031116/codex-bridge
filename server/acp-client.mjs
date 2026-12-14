@@ -940,6 +940,7 @@ export const DEFAULT_PLUGIN_SETTINGS = {
   defaultFastMode: false,
   autoHandoffDefault: false,
   showQuota: true,
+  permissionAutoDelegateSec: 10,
   codexBinaryOverride: "",
 };
 
@@ -952,6 +953,10 @@ export function normalizePluginSettings(raw = {}) {
     typeof src.defaultModeId === "string" && src.defaultModeId.trim()
       ? src.defaultModeId.trim()
       : DEFAULT_PLUGIN_SETTINGS.defaultModeId;
+  const rawSec = Number(src.permissionAutoDelegateSec);
+  const delegateSec = Number.isFinite(rawSec)
+    ? Math.max(0, Math.min(300, Math.round(rawSec)))
+    : DEFAULT_PLUGIN_SETTINGS.permissionAutoDelegateSec;
   return {
     defaultModeId: mode,
     defaultModelId: typeof src.defaultModelId === "string" ? src.defaultModelId.trim() : "",
@@ -959,6 +964,7 @@ export function normalizePluginSettings(raw = {}) {
     defaultFastMode: src.defaultFastMode === true,
     autoHandoffDefault: src.autoHandoffDefault === true,
     showQuota: src.showQuota !== false,
+    permissionAutoDelegateSec: delegateSec,
     codexBinaryOverride:
       typeof src.codexBinaryOverride === "string" ? src.codexBinaryOverride.trim() : "",
   };
@@ -2016,12 +2022,19 @@ export class CodexAcpBridge {
 
     const permissionId = `perm_${++this.permissionSeq}`;
     const deferred = createDeferred();
+    const now = Date.now();
+    const delegateSec = Number(this.pluginSettings?.permissionAutoDelegateSec ?? 10);
+    const delegateAfterMs =
+      Number.isFinite(delegateSec) && delegateSec > 0 ? Math.round(delegateSec * 1000) : 0;
     const entry = {
       permissionId,
       sessionId: params.sessionId,
       toolCall: params.toolCall,
       options: params.options || [],
-      createdAt: Date.now(),
+      createdAt: now,
+      delegateAfterMs,
+      delegateAt: delegateAfterMs > 0 ? now + delegateAfterMs : null,
+      holdAutoDelegate: false,
     };
 
     session.pendingPermissions.push(entry);
@@ -2078,6 +2091,32 @@ export class CodexAcpBridge {
       },
     });
     return { permissionId, outcome: "selected", optionId };
+  }
+
+  /**
+   * 用户在倒计时内主动接管审批，取消当前请求的自动代理审批倒计时。
+   */
+  async holdPermissionAutoDelegate({ permissionId }) {
+    const waiter = this.permissionWaiters.get(permissionId);
+    if (!waiter) {
+      throw new Error(`未找到待审批请求: ${permissionId}`);
+    }
+    const session = this.sessions.get(waiter.sessionId);
+    if (session) {
+      const target = (session.pendingPermissions || []).find((p) => p.permissionId === permissionId);
+      if (target) {
+        target.holdAutoDelegate = true;
+        target.delegateAt = null;
+        target.delegateAfterMs = 0;
+      }
+      session.updatedAt = Date.now();
+      if (session.status === "waiting_permission") {
+        await this._writeTurnEvent(session, "waiting_permission", {
+          summary: buildTurnSummary(session, session.activeTurn?.turnStartIndex || 0),
+        });
+      }
+    }
+    return { permissionId, held: true };
   }
 
   /**
@@ -3169,6 +3208,9 @@ export class CodexAcpBridge {
         // 忽略退出错误
       }
       this.childProcess = null;
+    }
+    if (this._eventWriteTails.size > 0) {
+      await Promise.allSettled(Array.from(this._eventWriteTails.values()));
     }
   }
 }

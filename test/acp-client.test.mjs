@@ -1019,3 +1019,45 @@ test("CodexAcpBridge 切号后自动隔离其他账号会话、阻止跨账号�
     await fs.rm(codexHome, { recursive: true, force: true });
   }
 });
+
+test("CodexAcpBridge 审批默认附带 10s 委托时间窗且支持 holdPermissionAutoDelegate 暂停", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-perm-delegate-"));
+  const harness = createInMemoryAcpHarness({ requirePermission: true });
+  const bridge = new CodexAcpBridge({
+    dataDir,
+    defaultCwd: process.cwd(),
+    createStream: harness.createStream,
+  });
+
+  try {
+    const settings = bridge.getPluginSettings();
+    assert.equal(settings.permissionAutoDelegateSec, 10);
+
+    const created = await bridge.startSession({ title: "审批委托测试", createdBy: "user" });
+    const interrupted = await bridge.sendPrompt({
+      sessionId: created.sessionId,
+      prompt: "执行审批测试",
+      wait: true,
+      timeoutMs: 3000,
+    });
+
+    assert.equal(interrupted.outcome, "waiting_permission");
+    const perm = interrupted.pendingPermissions[0];
+    assert.equal(perm.delegateAfterMs, 10000);
+    assert.equal(typeof perm.delegateAt, "number");
+    assert.equal(perm.holdAutoDelegate, false);
+
+    // 暂停自动代审后，事件文件与快照均应更新 holdAutoDelegate=true
+    const held = await bridge.holdPermissionAutoDelegate({ permissionId: perm.permissionId });
+    assert.equal(held.held, true);
+    const snap = await bridge.getSessionSnapshot(created.sessionId);
+    assert.equal(snap.pendingPermissions[0].holdAutoDelegate, true);
+    assert.equal(snap.pendingPermissions[0].delegateAt, null);
+
+    await bridge.respondPermission({ permissionId: perm.permissionId, optionId: "allow_once" });
+    await new Promise((r) => setTimeout(r, 80));
+  } finally {
+    await bridge.close();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

@@ -809,6 +809,22 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
   );
 
   server.registerTool(
+    "codex_app_hold_permission",
+    {
+      title: "Hold Permission Auto Delegation",
+      description: "Cancel the auto-delegation countdown for a pending permission so the user can review manually.",
+      inputSchema: z.object({
+        permissionId: z.string(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ permissionId }) => {
+      const res = await activeBridge.holdPermissionAutoDelegate({ permissionId });
+      return okResult("ok", res);
+    },
+  );
+
+  server.registerTool(
     "codex_app_reconnect",
     {
       title: "Reconnect Codex",

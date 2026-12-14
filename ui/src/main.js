@@ -71,6 +71,8 @@ const el = {
   setDefaultFastMode: document.getElementById("setDefaultFastMode"),
   setAutoHandoffDefault: document.getElementById("setAutoHandoffDefault"),
   setShowQuota: document.getElementById("setShowQuota"),
+  setPermAutoDelegate: document.getElementById("setPermAutoDelegate"),
+  setPermAutoDelegateSec: document.getElementById("setPermAutoDelegateSec"),
   settingsRuntimeMeta: document.getElementById("settingsRuntimeMeta"),
   setBinaryOverride: document.getElementById("setBinaryOverride"),
   settingsProjectList: document.getElementById("settingsProjectList"),
@@ -106,6 +108,9 @@ const el = {
   permTitle: document.getElementById("permTitle"),
   permDetail: document.getElementById("permDetail"),
   permActions: document.getElementById("permActions"),
+  permCountdownRow: document.getElementById("permCountdownRow"),
+  permCountdownText: document.getElementById("permCountdownText"),
+  permHoldBtn: document.getElementById("permHoldBtn"),
   composerAttachments: document.getElementById("composerAttachments"),
   composerBox: document.querySelector(".composer-box"),
   promptInput: document.getElementById("promptInput"),
@@ -161,6 +166,9 @@ const state = {
   snapshotSeq: 0,
   lastPermSignature: "",
   respondingPermissionId: null,
+  permCountdownTimer: null,
+  delegatedPermissionIds: new Set(),
+  heldPermissionIds: new Set(),
   connected: false,
   authStatus: null,
   currentAccountId: null,
@@ -177,6 +185,7 @@ const state = {
     defaultFastMode: false,
     autoHandoffDefault: false,
     showQuota: true,
+    permissionAutoDelegateSec: 10,
     codexBinaryOverride: "",
   },
   settingsInitialized: false,
@@ -1586,12 +1595,104 @@ function formatPermissionOptionLabel(rawName) {
   return text;
 }
 
+function clearPermCountdownTimer() {
+  if (state.permCountdownTimer) {
+    clearInterval(state.permCountdownTimer);
+    state.permCountdownTimer = null;
+  }
+}
+
+function formatPermDelegationPrompt(session, current) {
+  const detail = formatPermissionDetail(current);
+  const opts = (current?.options || [])
+    .map((o) => `${o.optionId}(${o.name || o.kind || ""})`)
+    .join(", ");
+  return [
+    `[Codex 审批超时委托] 用户在 ${Math.max(1, Math.round((current?.delegateAfterMs || 10000) / 1000))} 秒内未手动处理以下审批，请由 Antigravity 评估安全性并代理审批：`,
+    `- 会话：${session?.title || session?.sessionId} (${session?.sessionId})`,
+    `- permissionId：${current.permissionId}`,
+    `- 操作：${current.toolCall?.title || current.toolCall?.kind || "操作"}`,
+    detail ? `- 详情：\n${detail.slice(0, 600)}` : null,
+    opts ? `- 可选项：${opts}` : null,
+    ``,
+    `1. 若属于常规安全开发操作（读写工作区文件、编译、跑测试、只读查询等），请直接调用 \`codex_respond_permission({ permissionId: "${current.permissionId}", optionId: "<allow_once或合适选项>" })\` 批准放行，并调用 \`codex_send_prompt\` / 后台 \`wait-turn.mjs\` 关注后续结果；`,
+    `2. 若属于高危不可逆操作（删除目录/数据、强推 Git、访问敏感凭据等），请勿私自放行，向用户明确告警等待确认。`,
+  ]
+    .filter((x) => x !== null)
+    .join("\n");
+}
+
+function updatePermCountdownBanner() {
+  if (!el.permCountdownRow || !el.permCountdownText) return;
+  const perms = state.session?.pendingPermissions || [];
+  const current = perms[0];
+  if (!current) {
+    el.permCountdownRow.classList.remove("show");
+    clearPermCountdownTimer();
+    return;
+  }
+
+  const isHeld = Boolean(current.holdAutoDelegate || state.heldPermissionIds.has(current.permissionId));
+  const hasHost = Boolean(state.session?.watchedByHost || state.canMessageHost);
+  if (!hasHost || (!current.delegateAt && !isHeld && !state.delegatedPermissionIds.has(current.permissionId))) {
+    el.permCountdownRow.classList.remove("show");
+    clearPermCountdownTimer();
+    return;
+  }
+
+  el.permCountdownRow.classList.add("show");
+  if (isHeld) {
+    el.permCountdownText.innerHTML = "已暂停自动代审，等待你手动确认";
+    if (el.permHoldBtn) el.permHoldBtn.style.display = "none";
+    clearPermCountdownTimer();
+    return;
+  }
+
+  const remainingMs = Math.max(0, (current.delegateAt || 0) - Date.now());
+  if (remainingMs > 0) {
+    const secs = Math.ceil(remainingMs / 1000);
+    el.permCountdownText.innerHTML = `若未处理，<strong>${secs}s</strong> 后将自动交由 Antigravity 代理审批`;
+    if (el.permHoldBtn) {
+      el.permHoldBtn.style.display = "inline-flex";
+      el.permHoldBtn.disabled = false;
+    }
+    return;
+  }
+
+  if (el.permHoldBtn) el.permHoldBtn.style.display = "none";
+  clearPermCountdownTimer();
+
+  if (state.session?.watchedByHost) {
+    el.permCountdownText.innerHTML = "已超时，正由 Antigravity 后台接管审批…";
+    return;
+  }
+
+  if (state.canMessageHost) {
+    el.permCountdownText.innerHTML = "已超时，已自动交由 Antigravity 代理审批";
+    if (!state.delegatedPermissionIds.has(current.permissionId)) {
+      state.delegatedPermissionIds.add(current.permissionId);
+      const msg = formatPermDelegationPrompt(state.session, current);
+      void app
+        .sendMessage({
+          role: "user",
+          content: [{ type: "text", text: msg }],
+        })
+        .then(() => showToast("审批超时，已自动交由 Antigravity 处理"))
+        .catch(() => {
+          state.delegatedPermissionIds.delete(current.permissionId);
+        });
+    }
+  }
+}
+
 function renderPermissions() {
   const perms = state.session?.pendingPermissions || [];
   if (perms.length === 0) {
     state.lastPermSignature = "";
     state.respondingPermissionId = null;
     el.permBanner.classList.remove("open");
+    clearPermCountdownTimer();
+    if (el.permCountdownRow) el.permCountdownRow.classList.remove("show");
     return;
   }
   const current = perms[0];
@@ -1602,6 +1703,8 @@ function renderPermissions() {
     perms.length,
     current.toolCall?.title || "",
     current.options || [],
+    Boolean(current.holdAutoDelegate),
+    current.delegateAt || 0,
   ]);
   const busy = state.respondingPermissionId === current.permissionId;
 
@@ -1609,6 +1712,7 @@ function renderPermissions() {
     for (const b of el.permActions.querySelectorAll("button")) {
       b.disabled = busy;
     }
+    updatePermCountdownBanner();
     return;
   }
   state.lastPermSignature = sig;
@@ -1656,6 +1760,17 @@ function renderPermissions() {
       }
     };
     el.permActions.appendChild(btn);
+  }
+
+  updatePermCountdownBanner();
+  if (
+    !state.permCountdownTimer &&
+    !current.holdAutoDelegate &&
+    !state.heldPermissionIds.has(current.permissionId) &&
+    current.delegateAt &&
+    (state.session?.watchedByHost || state.canMessageHost)
+  ) {
+    state.permCountdownTimer = setInterval(updatePermCountdownBanner, 250);
   }
 }
 
@@ -1932,6 +2047,13 @@ function populateSettingsForm() {
   if (el.setDefaultFastMode) el.setDefaultFastMode.checked = Boolean(gs.defaultFastMode);
   if (el.setAutoHandoffDefault) el.setAutoHandoffDefault.checked = Boolean(gs.autoHandoffDefault);
   if (el.setShowQuota) el.setShowQuota.checked = gs.showQuota !== false;
+  const delegateSec = Number(gs.permissionAutoDelegateSec ?? 10);
+  const delegateOn = Number.isFinite(delegateSec) && delegateSec > 0;
+  if (el.setPermAutoDelegate) el.setPermAutoDelegate.checked = delegateOn;
+  if (el.setPermAutoDelegateSec) {
+    el.setPermAutoDelegateSec.value = String(delegateOn ? delegateSec : 10);
+    el.setPermAutoDelegateSec.disabled = !delegateOn;
+  }
   if (el.setBinaryOverride) el.setBinaryOverride.value = gs.codexBinaryOverride || "";
 
   const { models, efforts } = getAllModelOptionsForSettings();
@@ -2708,6 +2830,10 @@ if (el.settingsSaveBtn) {
       defaultFastMode: Boolean(el.setDefaultFastMode?.checked),
       autoHandoffDefault: Boolean(el.setAutoHandoffDefault?.checked),
       showQuota: el.setShowQuota ? Boolean(el.setShowQuota.checked) : true,
+      permissionAutoDelegateSec:
+        el.setPermAutoDelegate && !el.setPermAutoDelegate.checked
+          ? 0
+          : Math.max(3, Math.min(300, Math.round(Number(el.setPermAutoDelegateSec?.value || 10)))),
       codexBinaryOverride: el.setBinaryOverride?.value.trim() || "",
     };
     try {
@@ -2740,6 +2866,30 @@ if (el.settingsSaveBtn) {
     }
   };
 }
+if (el.setPermAutoDelegate && el.setPermAutoDelegateSec) {
+  el.setPermAutoDelegate.onchange = () => {
+    el.setPermAutoDelegateSec.disabled = !el.setPermAutoDelegate.checked;
+  };
+}
+if (el.permHoldBtn) {
+  el.permHoldBtn.onclick = async () => {
+    const current = state.session?.pendingPermissions?.[0];
+    if (!current?.permissionId) return;
+    state.heldPermissionIds.add(current.permissionId);
+    el.permHoldBtn.disabled = true;
+    try {
+      await app.callServerTool({
+        name: "codex_app_hold_permission",
+        arguments: { permissionId: current.permissionId },
+      });
+    } catch {
+      // 忽略旧版服务端不支持 hold 工具
+    }
+    updatePermCountdownBanner();
+    showToast("已暂停自动代审，请手动确认");
+  };
+}
+
 if (el.settingsResetBtn) {
   el.settingsResetBtn.onclick = async () => {
     if (!state.connected || state.savingSettings) return;

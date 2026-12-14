@@ -274,3 +274,85 @@ test("wait-turn.mjs 支持 --skip-permission 审批续听并在运行期注册 w
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("wait-turn.mjs 支持审批宽限期（未到期不打扰，到期自动输出 [Codex 审批超时委托]）", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-wait-grace-"));
+  try {
+    // 1. 宽限期内用户手动放行 -> 不应触发 waiting_permission 唤醒，直到 completed 才返回
+    const futureDelegateAt = Date.now() + 800;
+    await writeEvent(dataDir, "s_grace_user", {
+      turnId: "t_g1",
+      title: "宽限内放行",
+      status: "waiting_permission",
+      pendingPermissions: [
+        {
+          permissionId: "perm_g1",
+          delegateAfterMs: 800,
+          delegateAt: futureDelegateAt,
+          holdAutoDelegate: false,
+          toolCall: { title: "Run npm test", kind: "execute" },
+          options: [{ optionId: "allow_once", name: "允许" }],
+        },
+      ],
+    });
+
+    const userHandledPromise = runWaitScript([
+      "--data-dir",
+      dataDir,
+      "--session",
+      "s_grace_user",
+      "--turn",
+      "t_g1",
+      "--timeout",
+      "10",
+    ]);
+
+    setTimeout(() => {
+      void writeEvent(dataDir, "s_grace_user", {
+        turnId: "t_g1",
+        title: "宽限内放行",
+        status: "completed",
+        summary: { assistantText: "用户在宽限期内放行后完成" },
+      });
+    }, 200);
+
+    const userHandledRes = await userHandledPromise;
+    assert.equal(userHandledRes.code, 0);
+    assert.match(userHandledRes.stdout, /用户在宽限期内放行后完成/);
+    assert.doesNotMatch(userHandledRes.stdout, /审批超时委托/);
+
+    // 2. 宽限期满仍未处理 -> 唤醒并输出 [Codex 审批超时委托]
+    await writeEvent(dataDir, "s_grace_timeout", {
+      turnId: "t_g2",
+      title: "超时委托测试",
+      status: "waiting_permission",
+      pendingPermissions: [
+        {
+          permissionId: "perm_g2",
+          delegateAfterMs: 250,
+          delegateAt: Date.now() + 250,
+          holdAutoDelegate: false,
+          toolCall: { title: "Run build", kind: "execute", rawInput: { command: "npm run build:ui" } },
+          options: [{ optionId: "allow_once", name: "允许一次" }],
+        },
+      ],
+    });
+
+    const delegatedRes = await runWaitScript([
+      "--data-dir",
+      dataDir,
+      "--session",
+      "s_grace_timeout",
+      "--turn",
+      "t_g2",
+      "--timeout",
+      "10",
+    ]);
+    assert.equal(delegatedRes.code, 0);
+    assert.match(delegatedRes.stdout, /\[Codex 审批超时委托\]/);
+    assert.match(delegatedRes.stdout, /npm run build:ui/);
+    assert.match(delegatedRes.stdout, /--skip-permission "perm_g2"/);
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});

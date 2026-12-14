@@ -1516,6 +1516,23 @@
         text-align: left;
         line-height: 1.4;
       }
+      .perm-countdown-row {
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        font-size: 11px;
+        color: var(--fg-2);
+        padding-top: 2px;
+        border-top: 1px dashed rgba(251, 191, 36, 0.28);
+      }
+      .perm-countdown-row.show {
+        display: flex;
+      }
+      .perm-countdown-text strong {
+        color: var(--warn);
+      }
 
       /* 底部签名式输入框 */
       .composer-wrap {
@@ -2138,6 +2155,10 @@
             <div id="permTitle" class="perm-head">需要权限确认</div>
             <div id="permDetail" class="perm-detail"></div>
             <div id="permActions" class="perm-actions"></div>
+            <div id="permCountdownRow" class="perm-countdown-row">
+              <span id="permCountdownText" class="perm-countdown-text"></span>
+              <button id="permHoldBtn" type="button" class="btn" style="height:24px;font-size:11px;padding:0 9px">我来处理（暂不代审）</button>
+            </div>
           </div>
         </div>
 
@@ -2271,6 +2292,17 @@
                 </span>
                 <input id="setShowQuota" type="checkbox" />
               </label>
+              <label class="settings-toggle">
+                <span class="settings-toggle-text">
+                  <span class="settings-toggle-label">审批超时自动交由 Antigravity 代理审批</span>
+                  <span class="settings-toggle-desc">先预留倒计时由你确认；超时未处理则让 Antigravity 评估安全性并代为放行</span>
+                </span>
+                <input id="setPermAutoDelegate" type="checkbox" />
+              </label>
+              <div class="field-group">
+                <label for="setPermAutoDelegateSec">审批等待时长（秒，默认 10 秒）</label>
+                <input id="setPermAutoDelegateSec" class="field" type="number" min="3" max="300" step="1" />
+              </div>
             </div>
 
             <div class="settings-section">
