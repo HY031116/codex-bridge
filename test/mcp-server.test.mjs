@@ -56,22 +56,27 @@ function createMockStreamFactory() {
         },
       ],
     }));
-    mockAgent.onRequest(AGENT_METHODS.session_new, async () => ({
-      sessionId: "sess_mcp_1",
-      modes: {
-        currentModeId: "workspace-write",
-        availableModes: [
-          { id: "workspace-write", name: "Workspace Write" },
-          { id: "agent", name: "Auto review" },
-          { id: "read-only", name: "Read-only" },
-        ],
-      },
-      models: {
-        currentModelId: "gpt-5.3-codex",
-        availableModels: [{ modelId: "gpt-5.3-codex", name: "GPT-5.3 Codex" }],
-      },
-      configOptions: [],
-    }));
+      let seq = 1;
+      mockAgent.onRequest(AGENT_METHODS.session_new, async () => {
+        const sid = seq === 1 ? "sess_mcp_1" : `sess_mcp_${seq}`;
+        seq += 1;
+        return {
+          sessionId: sid,
+          modes: {
+            currentModeId: "workspace-write",
+            availableModes: [
+              { id: "workspace-write", name: "Workspace Write" },
+              { id: "agent", name: "Auto review" },
+              { id: "read-only", name: "Read-only" },
+            ],
+          },
+          models: {
+            currentModelId: "gpt-5.3-codex",
+            availableModels: [{ modelId: "gpt-5.3-codex", name: "GPT-5.3 Codex" }],
+          },
+          configOptions: [],
+        };
+      });
     mockAgent.onRequest(AGENT_METHODS.session_set_mode, async () => ({}));
     mockAgent.onRequest(AGENT_METHODS.session_prompt, async (ctx) => {
       const promptText = ctx.params.prompt.map((b) => b.text).join("");
@@ -299,6 +304,24 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
         },
       });
       assert.equal(userManual.structuredContent.session.modes.currentModeId, "workspace-write");
+
+      // 验证 codex_send_prompt 传入 title 时（即使已有活跃会话）也会一键新建独立会话并派发，省掉一轮 codex_start_session
+      const oneShot = await client.callTool({
+        name: "codex_send_prompt",
+        arguments: {
+          cwd: expectedWs,
+          title: "一键派发任务",
+          prompt: "检查打包脚本",
+          wait: true,
+        },
+      });
+      assert.notEqual(oneShot.structuredContent.sessionId, userManual.structuredContent.session.sessionId);
+      const oneShotSnap = await client.callTool({
+        name: "codex_get_session",
+        arguments: { sessionId: oneShot.structuredContent.sessionId },
+      });
+      assert.equal(oneShotSnap.structuredContent.session.title, "一键派发任务");
+      assert.equal(oneShotSnap.structuredContent.session.modes.currentModeId, "agent");
     } finally {
       await bridge.close();
       await client.close();

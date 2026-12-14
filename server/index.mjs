@@ -200,6 +200,47 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     return modeId ?? prefs?.modeId;
   }
 
+  /**
+   * 结合项目偏好、全局默认模式及可选 Git Worktree 隔离创建新的共享 Codex 会话。
+   */
+  async function createSessionWithDefaults(args = {}, { defaultOriginator = "model" } = {}) {
+    const ws = await resolveWorkspaceContext(args.cwd);
+    const baseCwd = args.cwd || ws.defaultCwd;
+    const prefs = activeBridge.getProjectDefaults(baseCwd);
+
+    let sessionCwd = baseCwd;
+    let worktree = null;
+    if (args.isolateWorktree === true) {
+      worktree = await createIsolatedWorktree({
+        repoDir: baseCwd,
+        dataDir: activeBridge.dataDir || path.join(PLUGIN_ROOT, ".data"),
+        title: args.title,
+        branch: args.worktreeBranch,
+      });
+      sessionCwd = worktree.worktreePath;
+    }
+
+    const resolvedOriginator = args.createdBy || args.author || defaultOriginator;
+    const effectiveRequestedMode = resolveRequestedModeId({
+      modeId: args.modeId,
+      prefs,
+      originator: resolvedOriginator,
+    });
+
+    return activeBridge.startSession({
+      cwd: sessionCwd,
+      title: args.title,
+      modeId: effectiveRequestedMode,
+      modelId: args.modelId ?? prefs.modelId,
+      effort: args.effort ?? prefs.effort,
+      modelFromDefaults: !args.modelId && Boolean(prefs.modelId),
+      effortFromDefaults: !args.effort && Boolean(prefs.effort),
+      fastMode: args.fastMode,
+      worktree,
+      createdBy: resolvedOriginator,
+    });
+  }
+
   // 注册侧边栏 UI 资源
   registerAppResource(
     server,
@@ -350,41 +391,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       }),
     },
     async (args = {}) => {
-      const ws = await resolveWorkspaceContext(args.cwd);
-      const baseCwd = args.cwd || ws.defaultCwd;
-      const prefs = activeBridge.getProjectDefaults(baseCwd);
-
-      let sessionCwd = baseCwd;
-      let worktree = null;
-      if (args.isolateWorktree === true) {
-        worktree = await createIsolatedWorktree({
-          repoDir: baseCwd,
-          dataDir: activeBridge.dataDir || path.join(PLUGIN_ROOT, ".data"),
-          title: args.title,
-          branch: args.worktreeBranch,
-        });
-        sessionCwd = worktree.worktreePath;
-      }
-
-      const resolvedOriginator = args.createdBy || "model";
-      const effectiveRequestedMode = resolveRequestedModeId({
-        modeId: args.modeId,
-        prefs,
-        originator: resolvedOriginator,
-      });
-
-      const snapshot = await activeBridge.startSession({
-        cwd: sessionCwd,
-        title: args.title,
-        modeId: effectiveRequestedMode,
-        modelId: args.modelId ?? prefs.modelId,
-        effort: args.effort ?? prefs.effort,
-        modelFromDefaults: !args.modelId && Boolean(prefs.modelId),
-        effortFromDefaults: !args.effort && Boolean(prefs.effort),
-        fastMode: args.fastMode,
-        worktree,
-        createdBy: resolvedOriginator,
-      });
+      const snapshot = await createSessionWithDefaults(args, { defaultOriginator: "model" });
       const wtInfo = snapshot.worktree
         ? `，隔离分支：${snapshot.worktree.branch}（${snapshot.worktree.worktreePath}）`
         : "";
@@ -401,9 +408,16 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     {
       title: "Send Prompt to Codex",
       description:
-        "Send a prompt to a shared Codex session (or auto-create one if none is active). Defaults to non-blocking async dispatch and returns a waitCommand for event-driven wakeup.",
+        "Send a prompt to a shared Codex session, OR create a brand-new session (with optional title / isolateWorktree / modeId) and dispatch in a single call to save a model round-trip. Defaults to non-blocking async dispatch and returns a waitCommand for event-driven wakeup.",
       inputSchema: z.object({
-        sessionId: z.string().optional().describe("Target session ID; defaults to active session or creates one"),
+        sessionId: z
+          .string()
+          .optional()
+          .describe("Target existing session ID; omit (optionally with title/isolateWorktree/newSession) to create or use active session"),
+        newSession: z
+          .boolean()
+          .optional()
+          .describe("Force creating a brand-new session before dispatching (auto-enabled when title or isolateWorktree is provided without sessionId)"),
         prompt: z.string().optional().default("").describe("Instruction or question for Codex"),
         images: z
           .array(
@@ -424,37 +438,48 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
             "Default false (async dispatch with waitCommand for event-driven wakeup). Set true only for quick synchronous questions.",
           ),
         timeoutMs: z.number().int().positive().optional().describe("Wait timeout in milliseconds when wait=true (default 120000)"),
-        cwd: z.string().optional().describe("Working directory if auto-creating a new session"),
+        cwd: z.string().optional().describe("Working directory if creating a new session"),
+        title: z
+          .string()
+          .optional()
+          .describe("Human-friendly title for a newly created session (when omitted, creates a new session if no active one or when newSession/isolateWorktree is true)"),
         modeId: z
           .string()
           .optional()
-          .describe("Initial mode if auto-creating a new session (omit to inherit plugin default `agent`)"),
+          .describe("Initial mode if creating a new session (omit to inherit plugin default `agent`)"),
+        modelId: z.string().optional().describe("Optional Codex model ID when creating a new session"),
+        effort: z.string().optional().describe("Optional reasoning effort when creating a new session"),
+        fastMode: z.boolean().optional().describe("Enable Fast mode when creating a new session (false by default)"),
+        isolateWorktree: z
+          .boolean()
+          .optional()
+          .describe("Create an isolated git worktree branch and dispatch in one step when sessionId is omitted"),
+        worktreeBranch: z
+          .string()
+          .optional()
+          .describe("Optional custom branch name when isolateWorktree is true"),
       }),
     },
     async (args) => {
-      const ws = await resolveWorkspaceContext(args.cwd);
       let targetSessionId = args.sessionId;
+      const wantsNewSession =
+        !targetSessionId &&
+        Boolean(args.newSession === true || args.isolateWorktree === true || args.title);
       if (!targetSessionId) {
-        const list = await activeBridge.listSessions();
-        targetSessionId = list.activeSessionId;
+        if (!wantsNewSession) {
+          const list = await activeBridge.listSessions();
+          targetSessionId = list.activeSessionId;
+        }
         if (!targetSessionId) {
-          const baseCwd = args.cwd || ws.defaultCwd;
-          const prefs = activeBridge.getProjectDefaults(baseCwd);
-          const resolvedOriginator = args.author || "model";
-          const effectiveRequestedMode = resolveRequestedModeId({
-            modeId: args.modeId,
-            prefs,
-            originator: resolvedOriginator,
-          });
-          const created = await activeBridge.startSession({
-            cwd: baseCwd,
-            modeId: effectiveRequestedMode,
-            modelId: prefs.modelId,
-            effort: prefs.effort,
-            modelFromDefaults: Boolean(prefs.modelId),
-            effortFromDefaults: Boolean(prefs.effort),
-            createdBy: resolvedOriginator,
-          });
+          const fallbackTitle =
+            args.title ||
+            (typeof args.prompt === "string" && args.prompt.trim()
+              ? args.prompt.trim().slice(0, 28)
+              : undefined);
+          const created = await createSessionWithDefaults(
+            { ...args, title: fallbackTitle },
+            { defaultOriginator: "model" },
+          );
           targetSessionId = created.sessionId;
         }
       }

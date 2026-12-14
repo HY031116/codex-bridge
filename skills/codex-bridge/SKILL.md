@@ -14,8 +14,8 @@ description: Use when collaborating with OpenAI Codex or when the user asks to o
 
 ## 核心协作工作流
 
-### 1. 默认异步事件驱动流（不原地干等）
-- **派发中长任务**：调用 `codex_send_prompt`（默认 `wait: false`）秒级返回 `sessionId`、`turnId` 与 `waitCommand`。
+### 1. 默认异步事件驱动流（省往返、不原地干等）
+- **一键新建并派发中长任务**：直接调用 `codex_send_prompt`（可同时传 `cwd`、`title`、`isolateWorktree`、`modeId: "read-only"` 等参数，无需先调一次 `codex_start_session` 再发 prompt，直接省掉一轮模型往返！），默认 `wait: false` 秒级返回 `sessionId`、`turnId` 与 `waitCommand`。
 - **挂起零 Token 唤醒**：立刻用 `run_command`（设置 `WaitMsBeforeAsync: 500`）在后台运行工具返回的 `waitCommand`：
   - 然后你**可以立刻继续推进自己的工作**（或告知用户已派发任务并等待通知），**严禁循环轮询 `codex_get_session`**。
   - 当 Codex **完成**、**卡在安全审批**或**发生异常**时，后台进程会立刻退出并输出结构化交接摘要，系统会自动唤醒你。
@@ -28,9 +28,9 @@ description: Use when collaborating with OpenAI Codex or when the user asks to o
   - `--mode all`：任一会话触发审批立即唤醒，否则等所有会话全部完成后汇总返回。
 
 ### 3. 读写分离、默认权限与 Git Worktree 隔离（防并发冲突）
-- **默认沿用自动执行（`agent`）**：写入类任务调用 `codex_start_session` 时**不要传 `modeId: "workspace-write"`**（保持省略即可自动沿用插件设置的 `agent` 自动安全审查模式；除非用户明确要求每步确认才使用 `workspace-write`）。
-- **只读审查/分析**：创建或切换会话为 `modeId: "read-only"`，与主 Agent 零冲突并行工作。
-- **双写并发（避免互相覆盖代码）**：当主 Agent 也要修改当前仓库时，调用 `codex_start_session` 并传入 `isolateWorktree: true`（可选 `worktreeBranch`），为 Codex 自动开辟独立的临时 Git Worktree 分支。
+- **默认沿用自动执行（`agent`）**：写入类任务直接调用 `codex_send_prompt`（或 `codex_start_session`）时**不要传 `modeId: "workspace-write"`**（保持省略即可自动沿用插件设置的 `agent` 自动安全审查模式；除非用户明确要求每步确认才使用 `workspace-write`）。
+- **只读审查/分析**：传入 `modeId: "read-only"`，与主 Agent 零冲突并行工作。
+- **双写并发（避免互相覆盖代码）**：当主 Agent 也要修改当前仓库时，直接在 `codex_send_prompt`（或 `codex_start_session`）中传入 `isolateWorktree: true`（可选 `worktreeBranch`、`title`），为 Codex 自动开辟独立的临时 Git Worktree 分支。
 - **验收与清理**：Codex 完成后，调用 `codex_worktree(sessionId, action: "status")` 检视 diff 与提交；合并或采纳完毕后，调用 `codex_worktree(sessionId, action: "cleanup", deleteBranch: true)` 释放临时目录。
 
 ### 4. 中途纠偏（Steer）、审批超时委托与不断线机制
