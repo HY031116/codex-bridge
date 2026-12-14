@@ -268,6 +268,10 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
       });
       assert.equal(handoverRes.structuredContent.handover.sessionId, sid);
       assert.match(handoverRes.content[0].text, /检查关卡生成逻辑/);
+      assert.equal("rolloutPath" in handoverRes.structuredContent.handover, false);
+      assert.equal("sourceAccountEmail" in handoverRes.structuredContent.handover, false);
+      const full = await client.callTool({ name: "codex_prepare_handover", arguments: { sessionId: sid, mode: "full" } });
+      assert.deepEqual(full.structuredContent.handover.originalGoals, ["检查关卡生成逻辑"]);
 
       const acctsList = await client.callTool({
         name: "codex_list_accounts",
@@ -281,12 +285,14 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
       });
       assert.equal(Array.isArray(appAccts.structuredContent.accountsData.accounts), true);
 
-      // 验证模型侧误传 modeId="workspace-write" 时仍保持插件默认 agent，而用户侧明确指定与只读仍生效
+      // 显式模式与调用者身份无关，未指定模式沿用默认值。
       const modelStart = await client.callTool({
         name: "codex_start_session",
-        arguments: { cwd: expectedWs, title: "防降级测试", modeId: "workspace-write" },
+        arguments: { cwd: expectedWs, title: "显式模式测试", modeId: "workspace-write" },
       });
-      assert.equal(modelStart.structuredContent.session.modes.currentModeId, "agent");
+      assert.equal(modelStart.structuredContent.session.modes.currentModeId, "workspace-write");
+      assert.equal(modelStart.structuredContent.session.requestedMode, "workspace-write");
+      assert.equal(modelStart.structuredContent.session.effectiveMode, "workspace-write");
 
       const modelReadOnly = await client.callTool({
         name: "codex_start_session",
@@ -322,6 +328,38 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
       });
       assert.equal(oneShotSnap.structuredContent.session.title, "一键派发任务");
       assert.equal(oneShotSnap.structuredContent.session.modes.currentModeId, "agent");
+      const card = oneShotSnap.structuredContent.session;
+      assert.match(card.card.RESULT, /检查打包脚本/);
+      assert.equal(card.timeline, undefined);
+      assert.equal(oneShot.structuredContent.effectiveMode, "agent");
+      const stale = await client.callTool({ name: "codex_send_prompt", arguments: {
+        sessionId: card.sessionId, expectedTurnId: card.turnId, intent: "steer_only", prompt: "迟到的纠偏",
+      } });
+      assert.equal(stale.structuredContent.status, "turn_already_finished");
+      const history = await client.callTool({ name: "codex_get_session", arguments: {
+        sessionId: card.sessionId, turnId: card.turnId, view: "timeline", afterEventSeq: 0, maxChars: 900,
+      } });
+      assert.deepEqual(history.structuredContent.session.timeline.map((i) => i.kind), ["user", "assistant"]);
+
+      // 在同一批中混合成功、参数错误、重复请求，错误项仍保留在等待队列。
+      const live = bridge.sessions.get(card.sessionId);
+      live.activeTurn = { turnId: "batch", turnStartIndex: live.timeline.length };
+      const pending = ["first", "second"].map((toolCallId) => bridge._handlePermissionRequest({
+        sessionId: live.sessionId, toolCall: { toolCallId, kind: "execute" },
+        options: [{ optionId: "once", kind: "allow_once" }],
+      }));
+      const [first, second] = live.pendingPermissions;
+      const decision = { permissionId: first.permissionId, optionId: "once", turnId: "batch" };
+      const batch = await client.callTool({ name: "codex_resolve_permissions", arguments: {
+        decisions: [decision, { permissionId: second.permissionId, optionId: "invalid" }, decision],
+      } });
+      assert.equal(batch.structuredContent.resolved, 1);
+      assert.deepEqual(batch.structuredContent.results.map((r) => r.outcome), ["selected", "error", "already_resolved"]);
+      assert.deepEqual(live.pendingPermissions, [second]);
+      await bridge.respondPermission({ permissionId: second.permissionId, cancel: true });
+      assert.deepEqual((await Promise.all(pending)).map((p) => p.outcome.outcome), ["selected", "cancelled"]);
+      const stats = await client.callTool({ name: "codex_permission_stats", arguments: {} });
+      assert.equal(stats.structuredContent.counts.review_execution, 2);
     } finally {
       await bridge.close();
       await client.close();

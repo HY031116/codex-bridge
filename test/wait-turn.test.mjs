@@ -38,6 +38,54 @@ function runWaitScript(args) {
   });
 }
 
+test("并发监听只委托到期项一次，隔离人工、未到期、已跳过和错误归属", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-wait-mixed-"));
+  try {
+    const identity = { bridgeInstanceId: "instance", sessionId: "s", turnId: "t", eventSeq: 9 };
+    const base = { ...identity, delegateAt: Date.now() - 10, delegateAfterMs: 100 };
+    await writeEvent(dataDir, "s", { ...identity, status: "waiting_permission", pendingPermissions: [
+      { ...base, permissionId: "due" },
+      { ...base, permissionId: "held", holdAutoDelegate: true },
+      { ...base, permissionId: "future", delegateAt: Date.now() + 30000 },
+      { ...base, permissionId: "skipped" },
+      { ...base, permissionId: "wrong", turnId: "other" },
+    ] });
+    const args = ["--session", "s", "--data-dir", dataDir, "--json", "--timeout", "0.4", "--skip-permission", "skipped"];
+    const results = await Promise.all([runWaitScript(args), runWaitScript(args)]);
+    const packets = results.map((res) => JSON.parse(res.stdout));
+    assert.equal(packets.filter((p) => p.timedOut).length, 1);
+    const requests = packets.flatMap((p) => p.events[0].pendingPermissions);
+    assert.deepEqual(requests.map((p) => p.permissionId), ["due"]);
+    assert.equal(packets.find((p) => !p.timedOut).events[0].permissionState, "delegated");
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("合并窗口重读最新状态，跨会话仅生成一条续听命令", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-merge-"));
+  try {
+    const write = (id, held = false) => writeEvent(dataDir, id, {
+      status: "waiting_permission", pendingPermissions: [
+        { permissionId: "perm_" + id, delegateAt: Date.now() - 1, delegateAfterMs: 10, holdAutoDelegate: held },
+      ],
+    });
+    await write("a");
+    await write("b");
+    const proc = runWaitScript(["--data-dir", dataDir, "--session", "a,b,c", "--merge-ms", "450", "--timeout", "4"]);
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    await write("b", true);
+    await write("c");
+    const result = await proc;
+    assert.equal(result.code, 0);
+    assert.match(result.stdout, /--skip-permission "perm_a,perm_c"/);
+    assert.doesNotMatch(result.stdout, /perm_b/);
+    assert.equal(result.stdout.match(/--skip-permission/g).length, 1);
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("wait-turn.mjs 监听到 completed 后立即唤醒并输出结构化摘要", async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-wait-single-"));
   try {

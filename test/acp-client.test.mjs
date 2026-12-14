@@ -1003,7 +1003,7 @@ test("CodexAcpBridge 切号后自动隔离其他账号会话、阻止跨账号�
     assert.equal(crossSnap.timeline.some((i) => i.text.includes("重构房间生成")), true);
 
     // 准备交给 Antigravity 主导接力的交接包
-    const handover = await bridge.prepareHandover({ sessionId: sessAId });
+    const handover = await bridge.prepareHandover({ sessionId: sessAId, mode: "full" });
     assert.equal(handover.isOtherAccount, true);
     assert.equal(handover.sourceAccountId, "acct-uuid-A");
     assert.equal(handover.currentAccountId, "acct-uuid-B");
@@ -1054,7 +1054,10 @@ test("CodexAcpBridge 审批默认附带 10s 委托时间窗且支持 holdPermiss
     assert.equal(snap.pendingPermissions[0].holdAutoDelegate, true);
     assert.equal(snap.pendingPermissions[0].delegateAt, null);
 
-    await bridge.respondPermission({ permissionId: perm.permissionId, optionId: "allow_once" });
+    // 接管之后，过期的代理通知不能代用户确认。
+    const decision = { permissionId: perm.permissionId, optionId: "allow_once" };
+    await assert.rejects(bridge.respondPermission(decision), /用户已接管/);
+    await bridge.respondPermission(decision, true);
     await new Promise((r) => setTimeout(r, 80));
   } finally {
     await bridge.close();

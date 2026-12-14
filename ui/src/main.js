@@ -241,7 +241,9 @@ const state = {
   prevSessionStatus: new Map(),
   lastAutoHandoffKey: new Map(),
   lastRenderedSignature: "",
+  lastSidebarSignature: "",
   lastRenderedSessionId: null,
+  lastFocusSyncAt: 0,
   openDetailKeys: new Set(),
   closedDefaultDetailKeys: new Set(),
   pendingImages: [],
@@ -910,13 +912,26 @@ function schedulePolling() {
     clearTimeout(state.pollingTimer);
     state.pollingTimer = null;
   }
-  const st = state.session?.status;
-  if (st === "running" || st === "waiting_permission") {
-    state.pollingTimer = setTimeout(
-      () => fetchSnapshot(state.activeSessionId, { background: true }),
-      300,
-    );
-  }
+  // 未连接宿主或面板处于后台隐藏态时暂停轮询，切回前台会立即同步
+  if (!state.connected || document.hidden) return;
+  const st = !state.draftingNew ? state.session?.status : null;
+  const hasAnyActiveSession = state.sessions.some(
+    (s) => s.status === "running" || s.status === "waiting_permission",
+  );
+  // 当前打开会话运行/待审批时 300ms 实时刷新；其他会话在跑时 1s；全空闲时 2.5s 轻量保活
+  const intervalMs =
+    st === "running" || st === "waiting_permission"
+      ? 300
+      : hasAnyActiveSession
+        ? 1000
+        : 2500;
+  state.pollingTimer = setTimeout(
+    () =>
+      fetchSnapshot(state.draftingNew ? null : state.activeSessionId, {
+        background: true,
+      }),
+    intervalMs,
+  );
 }
 
 function renderSidebar() {
@@ -963,6 +978,35 @@ function renderSidebar() {
     if (!groups.has(key)) groups.set(key, { cwd, items: [] });
     groups.get(key).items.push(s);
   }
+
+  const sidebarSig = JSON.stringify({
+    query,
+    collapsed: [...collapsedSet].sort(),
+    hidden: [...hiddenSet].sort(),
+    expanded: [...state.expandedProjectGroups].sort(),
+    showOther: state.showOtherAccountSessions,
+    otherTotal: otherAccountTotal,
+    editing: state.editingSessionId || "",
+    menu: state.menuSessionId || "",
+    draft: state.draftingNew,
+    active: state.activeSessionId || "",
+    selectedCwd: state.selectedCwd || "",
+    defaultCwd: state.defaultCwd || "",
+    projects: collectKnownProjects(),
+    sessions: filteredSessions.map((s) => [
+      s.sessionId,
+      s.title,
+      s.cwd,
+      s.status,
+      Boolean(s.isOtherAccount),
+      Boolean(s.watchedByHost),
+      s.accountEmail || "",
+    ]),
+    hiddenMatches: query && !state.showOtherAccountSessions ? state.sessions.length : 0,
+  });
+  if (sidebarSig === state.lastSidebarSignature) return;
+  state.lastSidebarSignature = sidebarSig;
+  const prevScrollTop = el.sidebarList.scrollTop;
 
   const chevronDown = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>`;
   const chevronRight = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
@@ -1098,6 +1142,7 @@ function renderSidebar() {
     }
     ${otherAcctToggleHtml}
   `;
+  el.sidebarList.scrollTop = prevScrollTop;
 
   if (state.editingSessionId) {
     const input = el.sidebarList.querySelector("[data-inline-rename]");
@@ -1799,7 +1844,7 @@ function formatPermDelegationPrompt(session, current) {
     detail ? `- 详情：\n${detail.slice(0, 600)}` : null,
     opts ? `- 可选项：${opts}` : null,
     ``,
-    `1. 若属于常规安全开发操作（读写工作区文件、编译、跑测试、只读查询等），请直接调用 \`codex_respond_permission({ permissionId: "${current.permissionId}", optionId: "<allow_once或合适选项>" })\` 批准放行，并调用 \`codex_send_prompt\` / 后台 \`wait-turn.mjs\` 关注后续结果；`,
+    "1. 请核对 permissions 视图的完整操作、选项和用户授权，仅在明确允许时调用 codex_respond_permission 单次响应。不要重新派发任务。",
     `2. 若属于高危不可逆操作（删除目录/数据、强推 Git、访问敏感凭据等），请勿私自放行，向用户明确告警等待确认。`,
   ]
     .filter((x) => x !== null)
@@ -1856,12 +1901,17 @@ function updatePermCountdownBanner() {
     if (!state.delegatedPermissionIds.has(current.permissionId)) {
       state.delegatedPermissionIds.add(current.permissionId);
       const msg = formatPermDelegationPrompt(state.session, current);
-      void app
-        .sendMessage({
-          role: "user",
-          content: [{ type: "text", text: msg }],
+      // 由服务端与后台监听器竞争同一个通知标记，避免面板重复唤醒主对话。
+      void app.callServerTool({
+          name: "codex_app_permission",
+          arguments: { action: "claim", permissionId: current.permissionId },
         })
-        .then(() => showToast("审批超时，已自动交由 Antigravity 处理"))
+        .then(async (res) => {
+          if (res?.isError) throw new Error("无法确认委托状态");
+          if (!res?.structuredContent?.claimed) return;
+          await app.sendMessage({ role: "user", content: [{ type: "text", text: msg }] });
+          showToast("审批超时，已自动交由 Antigravity 处理");
+        })
         .catch(() => {
           el.permCountdownText.innerHTML = "自动代审通知发送失败，请手动点击上方按钮确认";
         });
@@ -1928,12 +1978,13 @@ function renderPermissions() {
         b.disabled = true;
       }
       try {
-        await app.callServerTool({
-          name: "codex_respond_permission",
-          arguments: { permissionId: current.permissionId, optionId: opt.optionId },
+        const decision = await app.callServerTool({
+          name: "codex_app_permission",
+          arguments: { action: "respond", permissionId: current.permissionId, optionId: opt.optionId },
         });
+        if (decision?.isError) throw new Error(decision.content?.[0]?.text || "审批失败");
         state.respondingPermissionId = null;
-        showToast("已提交审批");
+        showToast(decision.structuredContent?.outcome === "already_resolved" ? "该审批已结束" : "已提交审批");
         await fetchSnapshot(state.activeSessionId);
       } catch (err) {
         state.respondingPermissionId = null;
@@ -4127,14 +4178,18 @@ async function submitPrompt(overrideText, overrideImages = null) {
 
   try {
     if (isRunning && state.activeSessionId) {
-      await app.callServerTool({
+      const delivery = await app.callServerTool({
         name: "codex_app_steer",
         arguments: {
           sessionId: state.activeSessionId,
+          expectedTurnId: state.session.lastTurnId || undefined,
           prompt: text,
           ...(imgPayload.length > 0 ? { images: imgPayload } : {}),
         },
       });
+      if (delivery?.isError || delivery?.structuredContent?.status === "turn_already_finished") {
+        throw new Error(delivery?.isError ? "插话投递失败" : "原回合已结束，未发送插话");
+      }
       showToast("已发送插话");
     } else {
       let targetId = state.draftingNew ? null : state.activeSessionId;
@@ -4291,7 +4346,8 @@ async function triggerAntigravityHandover(sessionId, { copyOnly = false } = {}) 
     try {
       const res = await app.callServerTool({
         name: "codex_prepare_handover",
-        arguments: { sessionId: targetId },
+        // 手工复制保留完整历史，自动转交只使用精简内容。
+        arguments: { sessionId: targetId, mode: copyOnly || !state.canMessageHost ? "full" : "compact" },
       });
       handover = res?.structuredContent?.handover || null;
     } catch {
@@ -4321,8 +4377,7 @@ async function triggerAntigravityHandover(sessionId, { copyOnly = false } = {}) 
 
     const title = handover?.title || fallbackSession?.title || targetId;
     const cwd = handover?.cwd || fallbackSession?.cwd || state.defaultCwd || "";
-    const wt = handover?.worktree;
-    const currentAcct = handover?.currentAccountLabel || state.authStatus?.label || "当前账号";
+    const wt = handover?.worktree || fallbackSession?.worktree;
     const errNote = handover?.lastError || fallbackSession?.lastError || "";
     const isSameAcctQuotaHit = Boolean(
       !handover?.isOtherAccount &&
@@ -4331,8 +4386,8 @@ async function triggerAntigravityHandover(sessionId, { copyOnly = false } = {}) 
     );
 
     const actionInstruction = isSameAcctQuotaHit
-      ? `请先调用 \`codex_prepare_handover({ sessionId: "${targetId}" })\` 提取完整目标与进度，再调用 \`codex_list_accounts\` 检查是否有其他剩余额度充足的 Codex 账号；若有可用账号可先 \`codex_switch_account\` 切号并新建 Codex 会话续跑，若所有 Codex 账号额度都不足，则由 Antigravity 直接接管工作区代码修改与验证，不要在当前已耗尽额度的账号下重复重建空转。`
-      : `请调用 \`codex_prepare_handover({ sessionId: "${targetId}" })\` 提取完整原始目标、近期进展与改动文件，核对工作区状态后，在当前账号下新建会话（\`codex_start_session\` + \`codex_send_prompt\`）继续推进未完成部分，并挂起后台监听。`;
+      ? "请核对可用额度与工作区，按授权选择可用账号新建会话或直接接力，避免重复派发。"
+      : "请核对工作区及最新有效目标，在当前账号下新建会话继续未完成部分，并挂起后台监听。";
 
     const relayMsg = [
       `[Codex ${isSameAcctQuotaHit ? "额度受限" : "跨账号"}接力请求] 请由 Antigravity 主导接力继续以下未完成任务：`,
@@ -4340,8 +4395,9 @@ async function triggerAntigravityHandover(sessionId, { copyOnly = false } = {}) 
       `- 任务标题：${title}`,
       cwd ? `- 工作区：${cwd}` : null,
       wt?.branch ? `- 原隔离 Worktree：${wt.branch}（${wt.worktreePath}）` : null,
-      `- 当前活跃账号：${currentAcct}`,
-      errNote ? `- 原中断/报错原因：${errNote}` : null,
+      // 旧服务端返回的完整交接包可能含账号资料，避免直接转发。
+      handover?.handoverText && !("originalGoals" in handover) ? handover.handoverText
+        : `请先调用 codex_prepare_handover({ sessionId: "${targetId}" }) 核对进度。`,
       ``,
       actionInstruction,
     ]
@@ -4417,6 +4473,27 @@ app.onhostcontextchanged = (ctx) => {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
+
+// 面板重新可见或获得焦点时立即同步状态，后台隐藏时暂停轮询节省开销
+function syncOnForeground() {
+  if (!state.connected) return;
+  if (document.hidden) {
+    schedulePolling();
+    return;
+  }
+  const now = Date.now();
+  if (now - state.lastFocusSyncAt < 500) {
+    schedulePolling();
+    return;
+  }
+  state.lastFocusSyncAt = now;
+  void fetchSnapshot(state.draftingNew ? null : state.activeSessionId, {
+    background: true,
+  });
+}
+
+document.addEventListener("visibilitychange", syncOnForeground);
+window.addEventListener("focus", syncOnForeground);
 
 (async () => {
   try {

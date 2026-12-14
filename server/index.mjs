@@ -11,6 +11,7 @@ import {
   registerAppTool,
 } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
+import { cardText, clip, sessionView, turnCard } from "./turn-card.mjs";
 import { CodexAcpBridge } from "./acp-client.mjs";
 import {
   cleanupWorktree,
@@ -185,22 +186,6 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
   }
 
   /**
-   * 解析新建会话的权限模式：防止 Antigravity 模型误传 workspace-write 覆盖插件默认的自动执行 (agent)。
-   */
-  function resolveRequestedModeId({ modeId, prefs, originator }) {
-    const configuredDefault =
-      prefs?.modeId || activeBridge.pluginSettings?.defaultModeId || "agent";
-    if (
-      originator === "model" &&
-      modeId === "workspace-write" &&
-      configuredDefault !== "workspace-write"
-    ) {
-      return configuredDefault;
-    }
-    return modeId ?? prefs?.modeId;
-  }
-
-  /**
    * 结合项目偏好、全局默认模式及可选 Git Worktree 隔离创建新的共享 Codex 会话。
    */
   async function createSessionWithDefaults(args = {}, { defaultOriginator = "model" } = {}) {
@@ -221,11 +206,8 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     }
 
     const resolvedOriginator = args.createdBy || args.author || defaultOriginator;
-    const effectiveRequestedMode = resolveRequestedModeId({
-      modeId: args.modeId,
-      prefs,
-      originator: resolvedOriginator,
-    });
+    // 只有省略模式才沿用项目或全局偏好，不根据调用者身份替换显式模式。
+    const effectiveRequestedMode = args.modeId ?? prefs.modeId;
 
     return activeBridge.startSession({
       cwd: sessionCwd,
@@ -371,7 +353,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           .string()
           .optional()
           .describe(
-            "Initial permission/sandbox mode. Omit to use plugin default (`agent` auto-review, recommended for coding). Pass `read-only` only for read-only analysis; do NOT pass `workspace-write` unless the user explicitly requested manual approval.",
+            "新建会话权限模式。省略时使用项目或全局默认，显式指定时按请求设置。",
           ),
         modelId: z.string().optional().describe("Optional Codex model ID"),
         effort: z.string().optional().describe("Optional reasoning effort, e.g. low, medium, high"),
@@ -396,7 +378,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         ? `，隔离分支：${snapshot.worktree.branch}（${snapshot.worktree.worktreePath}）`
         : "";
       return okResult(
-        `已创建 Codex 会话 ${snapshot.sessionId}（标题：${snapshot.title}，目录：${snapshot.cwd}，模式：${snapshot.modes?.currentModeId || "默认"}${wtInfo}）。`,
+        `已创建 Codex 会话 ${snapshot.sessionId}（标题：${snapshot.title}，目录：${snapshot.cwd}，请求模式：${snapshot.requestedMode || "默认"}，实际模式：${snapshot.effectiveMode || "未知"}${wtInfo}）。`,
         { session: snapshot },
       );
     },
@@ -418,6 +400,8 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           .boolean()
           .optional()
           .describe("Force creating a brand-new session before dispatching (auto-enabled when title or isolateWorktree is provided without sessionId)"),
+        expectedTurnId: z.string().min(1).optional().describe("绑定目标回合，已结束时不创建新回合"),
+        intent: z.enum(["auto", "steer_only"]).optional(),
         prompt: z.string().optional().default("").describe("Instruction or question for Codex"),
         images: z
           .array(
@@ -461,6 +445,10 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       }),
     },
     async (args) => {
+      // 纠偏不隐式选择其他会话或创建隔离工作区。
+      if ((args.expectedTurnId || args.intent === "steer_only") && !args.sessionId) {
+        throw new Error("绑定回合的引导必须指定 sessionId");
+      }
       let targetSessionId = args.sessionId;
       const wantsNewSession =
         !targetSessionId &&
@@ -486,6 +474,8 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
 
       const result = await activeBridge.sendPrompt({
         sessionId: targetSessionId,
+        expectedTurnId: args.expectedTurnId,
+        intent: args.intent,
         prompt: args.prompt || "",
         images: args.images || [],
         author: args.author || "model",
@@ -495,7 +485,9 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
 
       let summary;
       let payload = result;
-      if (result.steered) {
+      if (result.status === "turn_already_finished") {
+        summary = "目标回合已结束，未发送引导或创建新回合。";
+      } else if (result.steered) {
         summary = `已向正在运行的会话 ${result.sessionId} 插入引导消息（steer）。`;
       } else if (result.started) {
         const waitCommand = buildWaitCommand({
@@ -511,19 +503,16 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           `已在后台启动 Codex 回合：会话 ${result.sessionId}（回合 ${result.turnId}）。${wtNote}`,
           `若需在完成或待审批时自动唤醒，请用 run_command（WaitMsBeforeAsync: 500）后台执行：`,
           waitCommand,
-          `提示：如需中途纠偏，可再次调用 codex_send_prompt 自动插入引导消息（steer）。`,
+          `请求模式 ${result.requestedMode || "默认"}，实际模式 ${result.effectiveMode || "未知"}。纠偏请绑定 expectedTurnId。`,
         ].join("\n");
-      } else if (result.outcome === "waiting_permission") {
-        const perms = result.pendingPermissions
-          .map((p) => `[${p.permissionId}] ${p.toolCall?.title || p.toolCall?.kind || "操作"}`)
-          .join("; ");
-        summary = `Codex 会话 ${result.sessionId} 正在等待安全审批：${perms}。请确认后调用 codex_respond_permission 或在侧边栏面板中审批。`;
-      } else if (result.outcome === "timeout") {
-        summary = `Codex 会话 ${result.sessionId} 仍在运行中（等待超时），可稍后调用 codex_get_session 查看进展。\n当前已输出：\n${result.assistantText || "(暂无文本输出)"}`;
       } else {
-        const files = result.turnSummary?.modifiedFiles || [];
-        const fileNote = files.length > 0 ? `\n\n改动文件：${files.join(", ")}` : "";
-        summary = `${result.assistantText || `Codex 回合已完成（stopReason=${result.stopReason}）。`}${fileNote}`;
+        // 同步快问保留短回复字段，避免将完整时间线和附件再次送入主对话。
+        const { recentItems, turnSummary, assistantText, pendingPermissions, ...meta } = result;
+        const card = turnCard(turnSummary, "", result.stopReason);
+        payload = { ...meta, card, assistantText: clip(assistantText, 600, true),
+          pendingPermissionCount: pendingPermissions?.length || 0 };
+        summary = result.outcome === "completed" ? cardText(card)
+          : "当前状态 " + result.outcome + "，请按需查询 status 或 permissions 视图。";
       }
 
       return okResult(summary, payload);
@@ -535,36 +524,27 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     "codex_get_session",
     {
       title: "Get Codex Session",
-      description: "Read the timeline, tool calls, diffs, mode/model state, and pending permissions of a session.",
+      description: "默认返回五行交接卡。按需查询状态、审批、文件、验证、结论、时间线或完整快照。",
       inputSchema: z.object({
-        sessionId: z.string().optional().describe("Target session ID (defaults to active session)"),
-        maxTimelineItems: z.number().int().positive().optional().describe("Max timeline entries to include"),
+        sessionId: z.string().optional(),
+        view: z.enum(["card", "status", "permissions", "files", "verification", "final", "timeline", "full"]).default("card"),
+        turnId: z.string().optional(),
+        afterEventSeq: z.number().int().nonnegative().optional(),
+        maxTimelineItems: z.number().int().positive().optional(),
+        maxChars: z.number().int().positive().optional().describe("返回字符预算，保留必要身份字段"),
       }),
     },
-    async ({ sessionId, maxTimelineItems } = {}) => {
-      const snapshot = await activeBridge.getSessionSnapshot(sessionId, {
-        maxTimelineItems: maxTimelineItems ?? 120,
-      });
-      if (!snapshot) {
-        return okResult("未找到指定会话。", { session: null });
-      }
-      const lastAssistant = [...snapshot.timeline]
-        .reverse()
-        .find((i) => i.kind === "assistant")?.text;
-      const modifiedFiles = snapshot.lastTurnSummary?.modifiedFiles || [];
-      const summary = [
-        `会话：${snapshot.title} (${snapshot.sessionId})`,
-        `状态：${snapshot.status} | 模式：${snapshot.modes?.currentModeId || "-"} | 模型：${snapshot.models?.currentModelId || "-"}`,
-        snapshot.worktree?.branch
-          ? `隔离分支：${snapshot.worktree.branch}（${snapshot.worktree.worktreePath}）`
-          : null,
-        modifiedFiles.length > 0 ? `最近回合改动文件：${modifiedFiles.join(", ")}` : null,
-        `待审批：${snapshot.pendingPermissions.length}`,
-        lastAssistant ? `最新回复：\n${lastAssistant.slice(0, 1200)}` : "暂无回复内容。",
-      ]
-        .filter(Boolean)
-        .join("\n");
-      return okResult(summary, { session: snapshot });
+    async (args) => {
+      // 先按回合筛选，再限制条目数，避免最近回合挤掉目标回合。
+      const snapshot = await activeBridge.getSessionSnapshot(args.sessionId, { maxTimelineItems: Number.MAX_SAFE_INTEGER });
+      if (!snapshot) return okResult("未找到指定会话。", { session: null });
+      const session = sessionView(snapshot, args);
+      // 文本客户端也能读取精简查询结果，完整快照仍只在结构化字段中返回。
+      const detail = session.verification ? [session.verification, session.risks].join("\n")
+        : session.modifiedFiles?.join("\n") || session.pendingPermissions?.map((p) => p.permissionId).join(", ");
+      const text = session.card ? cardText(session.card) : session.assistantText || detail ||
+        (session.unchanged ? "无新增事件" : "会话 " + session.sessionId + " · " + session.status + " · " + args.view);
+      return okResult(clip(text, args.maxChars ?? 600, true), { session });
     },
   );
 
@@ -604,28 +584,62 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     },
   );
 
+  // 单项和批量响应共享参数约束，禁止批量输入偷偷省略未知字段。
+  const permissionDecision = z.object({
+    permissionId: z.string().min(1),
+    sessionId: z.string().optional(),
+    bridgeInstanceId: z.string().optional(),
+    turnId: z.string().optional(),
+    eventSeq: z.number().int().positive().optional(),
+    optionId: z.string().optional().describe("本次请求提供的选项标识"),
+    cancel: z.boolean().optional().describe("取消时不同时提供选项"),
+  }).strict();
+
   // 7. 响应安全审批请求
   server.registerTool(
     "codex_respond_permission",
     {
       title: "Respond to Codex Permission",
       description: "Approve or reject a pending Codex permission request by permissionId and optionId.",
-      inputSchema: z.object({
-        permissionId: z.string().describe("Pending permission ID"),
-        optionId: z.string().optional().describe("Selected option ID from pendingPermissions[].options"),
-        cancel: z.boolean().optional().describe("Set true to cancel/reject the permission request"),
-      }),
+      inputSchema: permissionDecision,
     },
     async (args) => {
       const res = await activeBridge.respondPermission(args);
       return okResult(
-        res.outcome === "cancelled"
+        res.outcome === "already_resolved" ? "审批已处理或已结束。"
+          : res.outcome === "cancelled"
           ? `已取消审批请求 ${res.permissionId}。`
           : `已审批请求 ${res.permissionId}，选择选项：${res.optionId}。`,
         res,
       );
     },
   );
+
+  // 每项独立返回结果，已解决、人工接管或参数错误均不影响同批的其他请求。
+  server.registerTool("codex_resolve_permissions", {
+    title: "批量响应审批",
+    description: "逐条提交已核准的决议，不同请求互不影响。返回结果按输入顺序排列。",
+    inputSchema: z.object({ decisions: z.array(permissionDecision).min(1).max(32) }),
+  }, async ({ decisions }) => {
+    const results = await Promise.all(decisions.map(async (decision) => {
+      try {
+        return await activeBridge.respondPermission(decision);
+      } catch (err) {
+        return { permissionId: decision.permissionId, outcome: "error", error: err.message };
+      }
+    }));
+    const resolved = results.filter((r) => ["selected", "cancelled"].includes(r.outcome)).length;
+    return okResult(`已处理 ${resolved}/${results.length} 项，请核对逐项结果并续听。`, { resolved, results });
+  });
+
+  server.registerTool("codex_permission_stats", {
+    title: "本地审批统计",
+    description: "查询本进程的审批策略模式和匿名分类计数。",
+    inputSchema: z.object({}),
+  }, async () => {
+    const stats = activeBridge.permissionPolicy.snapshot();
+    return okResult(JSON.stringify(stats), stats);
+  });
 
   // 8. 取消正在执行的 Codex 回合
   server.registerTool(
@@ -710,6 +724,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         const lines = [
           `会话 ${sessionId} 的隔离 Worktree 状态：`,
           `分支：${status.branch}（基线：${status.baseRef || "-"}）| 目录：${status.worktreePath} | 存在：${status.exists ? "是" : "否"}`,
+          status.baseCommit ? `创建提交 ${status.baseCommit}，源目录未提交文件 ${status.sourceUncommittedFilesCount} 个` : null,
           status.statusShort ? `未提交改动：\n${status.statusShort}` : "未提交改动：无",
           status.workingDiffStat ? `工作区 Diff：\n${status.workingDiffStat}` : null,
           status.commitsAhead ? `新增提交：\n${status.commitsAhead}` : null,
@@ -747,13 +762,14 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     {
       title: "Prepare Codex Handover",
       description:
-        "Extract original goal, recent progress, modified files, and interruption reason from a Codex session (including cross-account local rollout history) so Antigravity can orchestrate a seamless continuation under the active account.",
+        "默认精简交接当前目标、修订、验证和阻塞。仅在确需历史与账号元数据时选择 full。",
       inputSchema: z.object({
         sessionId: z.string().optional().describe("Target Codex session ID (defaults to active session)"),
+        mode: z.enum(["compact", "full"]).default("compact"),
       }),
     },
-    async ({ sessionId } = {}) => {
-      const handover = await activeBridge.prepareHandover({ sessionId });
+    async ({ sessionId, mode }) => {
+      const handover = await activeBridge.prepareHandover({ sessionId, mode });
       return okResult(handover.handoverText, { handover });
     },
   );
@@ -830,6 +846,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       description: "Send mid-turn steering input from the Codex UI.",
       inputSchema: z.object({
         sessionId: z.string(),
+        expectedTurnId: z.string().optional(),
         prompt: z.string().optional().default(""),
         images: z
           .array(
@@ -844,9 +861,10 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       }),
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ sessionId, prompt, images }) => {
+    async ({ sessionId, prompt, images, expectedTurnId }) => {
       const res = await activeBridge.steerSession({
         sessionId,
+        expectedTurnId,
         prompt: prompt || "",
         images: images || [],
         author: "user",
@@ -870,6 +888,20 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       return okResult("ok", res);
     },
   );
+
+  // 接管后的响应限制在应用入口，模型侧工具不能用可选参数伪装成侧边栏操作。
+  server.registerTool("codex_app_permission", {
+    title: "侧边栏审批与通知",
+    inputSchema: z.object({
+      action: z.enum(["claim", "respond"]),
+      permissionId: z.string(),
+      optionId: z.string().optional(),
+    }),
+    _meta: { ui: { visibility: ["app"] } },
+  }, async ({ action, permissionId, optionId }) => {
+    if (action === "claim") return okResult("ok", { claimed: activeBridge.claimPanelDelegation(permissionId) });
+    return okResult("ok", await activeBridge.respondPermission({ permissionId, optionId }, true));
+  });
 
   server.registerTool(
     "codex_app_hold_permission",

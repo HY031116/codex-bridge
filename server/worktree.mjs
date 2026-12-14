@@ -81,6 +81,15 @@ export async function createIsolatedWorktree({ repoDir, dataDir, title, branch }
     throw new Error("当前 Git 仓库尚未有任何提交（HEAD 无效），无法创建 Worktree");
   }
 
+  // 固定创建时的提交，避免分支移动改变对比基线。逐文件统计未跟踪文件，重命名按一项计算。
+  const baseCommit = runGit(["rev-parse", "HEAD"], repoRoot);
+  const records = runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], repoRoot).split("\0");
+  let sourceUncommittedFilesCount = 0;
+  for (let i = 0; i < records.length; i++) {
+    if (!records[i]) continue;
+    sourceUncommittedFilesCount++;
+    if (/[RC]/.test(records[i].slice(0, 2))) i++;
+  }
   const slug = buildWorktreeSlug();
   const safeCustom = sanitizeBranchName(branch);
   const targetBranch = safeCustom || `codex/${slug}`;
@@ -88,13 +97,16 @@ export async function createIsolatedWorktree({ repoDir, dataDir, title, branch }
   await fsp.mkdir(worktreesRoot, { recursive: true });
 
   const worktreePath = path.join(worktreesRoot, slug);
-  runGit(["worktree", "add", "-b", targetBranch, worktreePath, "HEAD"], repoRoot);
+  runGit(["worktree", "add", "-b", targetBranch, worktreePath, baseCommit], repoRoot);
 
   return {
     repoRoot,
     worktreePath,
     branch: targetBranch,
     baseRef,
+    baseCommit,
+    sourceDirty: sourceUncommittedFilesCount > 0,
+    sourceUncommittedFilesCount,
     title: title ? String(title).trim() : "",
     createdAt: Date.now(),
   };
@@ -103,10 +115,14 @@ export async function createIsolatedWorktree({ repoDir, dataDir, title, branch }
 /**
  * 查询隔离 Worktree 的工作区改动状态、提交差异与 Diff 统计。
  */
-export async function getWorktreeStatus({ repoRoot, worktreePath, branch, baseRef } = {}) {
+export async function getWorktreeStatus({ repoRoot, worktreePath, branch, baseRef,
+  baseCommit, sourceDirty, sourceUncommittedFilesCount } = {}) {
+  const baseline = { baseCommit, sourceDirty, sourceUncommittedFilesCount };
+  const compareRef = baseCommit || baseRef;
   const exists = Boolean(worktreePath && fs.existsSync(worktreePath));
   if (!exists) {
     return {
+      ...baseline,
       exists: false,
       repoRoot: repoRoot || "",
       worktreePath: worktreePath || "",
@@ -126,16 +142,17 @@ export async function getWorktreeStatus({ repoRoot, worktreePath, branch, baseRe
 
   let commitsAhead = "";
   let branchDiffStat = "";
-  if (baseRef) {
+  if (compareRef) {
     try {
-      commitsAhead = runGit(["log", "--oneline", `${baseRef}..HEAD`], worktreePath);
-      branchDiffStat = runGit(["diff", "--stat", `${baseRef}...HEAD`], worktreePath);
+      commitsAhead = runGit(["log", "--oneline", `${compareRef}..HEAD`], worktreePath);
+      branchDiffStat = runGit(["diff", "--stat", `${compareRef}...HEAD`], worktreePath);
     } catch {
       // 基线分支若已被删除或改名则跳过对比
     }
   }
 
   return {
+    ...baseline,
     exists: true,
     repoRoot: repoRoot || "",
     worktreePath,

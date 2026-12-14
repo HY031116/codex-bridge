@@ -13,6 +13,8 @@ import {
   client as createAcpClient,
   ndJsonStream,
 } from "@agentclientprotocol/sdk";
+import { compactHandover } from "./turn-card.mjs";
+import { hostPolicy, PermissionPolicy } from "./permission-policy.mjs";
 import { AccountManager } from "./account-manager.mjs";
 
 /**
@@ -904,11 +906,28 @@ export function toSafeEventFileName(sessionId) {
   return `${String(sessionId || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
 }
 
+// 侧边栏与后台监听器共享原子占位，不能由两个通知渠道分别委托同一请求。
+export function claimDelegation(watchesDir, entry, now = Date.now()) {
+  const { permissionId, bridgeInstanceId, sessionId, turnId, eventSeq } = entry;
+  const marker = path.join(watchesDir, "delegated_" + toSafeEventFileName(permissionId));
+  try {
+    fs.writeFileSync(marker, JSON.stringify({
+      permissionId, bridgeInstanceId, sessionId, turnId, eventSeq, delegatedAt: now,
+    }), { flag: "wx" });
+    return true;
+  } catch (err) {
+    if (err.code === "EEXIST") return false;
+    throw err;
+  }
+}
+
 /**
  * 从会话时间线的指定起始位置提取结构化回合交接摘要（输出文本、改动文件、执行命令与工具调用计数）。
  */
-export function buildTurnSummary(session, turnStartIndex = 0) {
-  const items = Array.isArray(session?.timeline) ? session.timeline.slice(turnStartIndex) : [];
+export function buildTurnSummary(session, turnStartIndex = 0, turnId = session?.activeTurn?.turnId) {
+  // 时间线滚动裁剪后原起始下标可能失效，优先根据回合标识取数。
+  const timeline = Array.isArray(session?.timeline) ? session.timeline : [];
+  const items = turnId ? timeline.filter((i) => i.turnId === turnId) : timeline.slice(turnStartIndex);
   const assistantChunks = [];
   const modifiedFileSet = new Set();
   const commandsRun = [];
@@ -1017,12 +1036,15 @@ export class CodexAcpBridge {
     this.pluginSettings = normalizePluginSettings(options.pluginSettings);
     /** @type {Map<string, { sessionId: string, resolve: Function, reject: Function }>} */
     this.permissionWaiters = new Map();
+    this.restoringSessions = new Map();
+    this.permissionPolicy = new PermissionPolicy(options.permissionPolicy ?? hostPolicy());
     /** @type {Map<string, Set<Function>>} 当权限入队或回合结束时通知正在等待的 prompt */
     this.sessionEventListeners = new Map();
     /** @type {string | null} 最近活跃的会话 ID */
     this.activeSessionId = null;
 
-    this.permissionSeq = 0;
+    // 进程重启后，即使恢复同一会话也不能复用旧审批身份。
+    this.bridgeInstanceId = crypto.randomUUID();
     this.itemSeq = 0;
     this.turnSeq = 0;
     this.eventWriteSeq = 0;
@@ -1082,7 +1104,8 @@ export class CodexAcpBridge {
       return watched;
     }
     for (const ent of entries) {
-      if (!ent.isFile() || !ent.name.endsWith(".json")) continue;
+      // 委托标记没有进程号，不能按失效的监听进程锁清理。
+      if (!ent.isFile() || ent.name.startsWith("delegated_") || !ent.name.endsWith(".json")) continue;
       const fullPath = path.join(watchDir, ent.name);
       try {
         const raw = await fsp.readFile(fullPath, "utf-8");
@@ -1117,15 +1140,18 @@ export class CodexAcpBridge {
    * 将会话最新状态与结构化摘要原子写入事件文件，供外部零 Token 监听进程唤醒主 Agent。
    */
   async _writeTurnEvent(session, status, extra = {}) {
-    if (!this.dataDir || !session?.sessionId) return;
+    if (!session?.sessionId) return;
+    // 内存模式也分配事件序号，审批创建序号保持不变，后续快照只推进会话游标。
+    session.eventSeq = (session.eventSeq || 0) + 1;
+    if (!this.dataDir) return;
     const eventsDir = path.join(this.dataDir, "events");
     const targetPath = path.join(eventsDir, toSafeEventFileName(session.sessionId));
-    session.eventSeq = (session.eventSeq || 0) + 1;
     const isTerminal = status === "completed" || status === "error" || status === "disconnected";
     const payload = {
       sessionId: session.sessionId,
       turnId: extra.turnId ?? session.activeTurn?.turnId ?? session.lastTurnId ?? null,
       eventSeq: session.eventSeq,
+      bridgeInstanceId: this.bridgeInstanceId,
       title: session.title,
       cwd: session.cwd,
       worktree: session.worktree ? structuredClone(session.worktree) : null,
@@ -1343,6 +1369,8 @@ export class CodexAcpBridge {
           accountEmail: session.accountEmail ?? null,
           rolloutPath: session.rolloutPath ?? null,
           currentModeId: session.modes?.currentModeId ?? null,
+          requestedMode: session.requestedMode ?? null,
+          eventSeq: session.eventSeq,
           currentModelId: session.models?.currentModelId ?? null,
           lastPromptPreview: session.lastPromptPreview ?? "",
           worktree: session.worktree ? structuredClone(session.worktree) : null,
@@ -1781,7 +1809,8 @@ export class CodexAcpBridge {
       if (wasActive) {
         session.status = "error";
         session.lastError = reason;
-        session.pendingPermissions = [];
+        this._cancelPendingPermissions(session);
+        session.activeTurn = null;
         void this._writeTurnEvent(session, "disconnected", { error: reason });
       }
       this._emitSessionEvent(session.sessionId, { type: "disconnected", reason });
@@ -1867,16 +1896,18 @@ export class CodexAcpBridge {
     };
   }
 
-  _appendChunk(session, kind, text) {
+  _appendChunk(session, kind, text, revision) {
     if (!text) return;
     const last = session.timeline[session.timeline.length - 1];
-    if (last && last.kind === kind && last.streaming) {
+    if (last && last.kind === kind && last.streaming && last.turnId === revision.turnId) {
+      last.eventSeq = revision.eventSeq;
       last.text += text;
       last.updatedAt = Date.now();
       return;
     }
     this._finalizeStreaming(session);
     session.timeline.push({
+      ...revision,
       id: `item_${++this.itemSeq}`,
       kind,
       text,
@@ -1906,31 +1937,34 @@ export class CodexAcpBridge {
       });
     }
     const update = notification.update;
+    // 每个增量都有游标，流式追加和工具状态变化也可被增量查询捕获。
+    const revision = { turnId: session.activeTurn?.turnId ?? null, eventSeq: ++session.eventSeq };
     session.updatedAt = Date.now();
 
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
         if (update.content?.type === "text") {
-          this._appendChunk(session, "assistant", update.content.text);
+          this._appendChunk(session, "assistant", update.content.text, revision);
         }
         break;
       }
       case "agent_thought_chunk": {
         if (update.content?.type === "text") {
-          this._appendChunk(session, "thought", update.content.text);
+          this._appendChunk(session, "thought", update.content.text, revision);
         }
         break;
       }
       case "user_message_chunk": {
         // 仅在加载历史会话且当前时间线为空或非本轮刚写入时记录
         if (update.content?.type === "text" && session.status !== "running") {
-          this._appendChunk(session, "user", update.content.text);
+          this._appendChunk(session, "user", update.content.text, revision);
         }
         break;
       }
       case "tool_call": {
         this._finalizeStreaming(session);
         session.timeline.push({
+          ...revision,
           id: `tool_${update.toolCallId}`,
           toolCallId: update.toolCallId,
           kind: "tool_call",
@@ -1947,10 +1981,11 @@ export class CodexAcpBridge {
         break;
       }
       case "tool_call_update": {
-        const existing = session.timeline.find(
-          (item) => item.kind === "tool_call" && item.toolCallId === update.toolCallId,
+        const existing = session.timeline.findLast(
+          (item) => item.kind === "tool_call" && item.turnId === revision.turnId && item.toolCallId === update.toolCallId,
         );
         if (existing) {
+          Object.assign(existing, revision);
           if (update.title != null) existing.title = update.title;
           if (update.kind != null) existing.toolKind = update.kind;
           if (update.status != null) existing.status = update.status;
@@ -1961,6 +1996,7 @@ export class CodexAcpBridge {
           existing.updatedAt = Date.now();
         } else {
           session.timeline.push({
+            ...revision,
             id: `tool_${update.toolCallId}`,
             toolCallId: update.toolCallId,
             kind: "tool_call",
@@ -1981,10 +2017,12 @@ export class CodexAcpBridge {
         this._finalizeStreaming(session);
         const existingPlan = session.timeline.find((i) => i.kind === "plan" && i.streaming);
         if (existingPlan) {
+          Object.assign(existingPlan, revision);
           existingPlan.entries = update.entries ?? [];
           existingPlan.updatedAt = Date.now();
         } else {
           session.timeline.push({
+            ...revision,
             id: `item_${++this.itemSeq}`,
             kind: "plan",
             entries: update.entries ?? [],
@@ -2081,23 +2119,31 @@ export class CodexAcpBridge {
   }
 
   async _handlePermissionRequest(params) {
-    const session = this.sessions.get(params.sessionId) || this._createSessionRecord({
-      sessionId: params.sessionId,
-      cwd: this.defaultCwd,
-      createdBy: "external",
-    });
-
-    const permissionId = `perm_${++this.permissionSeq}`;
+    const session = this.sessions.get(params.sessionId);
+    // 无有效回合的迟到请求不能附着到其他会话。
+    if (!session?.live || !session.activeTurn || session.activeTurn.cancelling) {
+      return { outcome: { outcome: "cancelled" } };
+    }
+    // 观察模式只累计匿名计数。仅明确启用执行模式且规则命中才直接答复 ACP。
+    const decision = this.permissionPolicy.evaluate(session, params);
+    if (decision) return { outcome: decision };
+    const permissionId = "perm_" + crypto.randomUUID();
+    const identity = {
+      permissionId,
+      bridgeInstanceId: this.bridgeInstanceId,
+      sessionId: session.sessionId,
+      turnId: session.activeTurn.turnId,
+      eventSeq: session.eventSeq + 1,
+    };
     const deferred = createDeferred();
     const now = Date.now();
     const delegateSec = Number(this.pluginSettings?.permissionAutoDelegateSec ?? 10);
     const delegateAfterMs =
       Number.isFinite(delegateSec) && delegateSec > 0 ? Math.round(delegateSec * 1000) : 0;
     const entry = {
-      permissionId,
-      sessionId: params.sessionId,
-      toolCall: params.toolCall,
-      options: params.options || [],
+      ...identity,
+      toolCall: structuredClone(params.toolCall),
+      options: structuredClone(params.options || []),
       createdAt: now,
       delegateAfterMs,
       delegateAt: delegateAfterMs > 0 ? now + delegateAfterMs : null,
@@ -2108,65 +2154,89 @@ export class CodexAcpBridge {
     session.status = "waiting_permission";
     session.updatedAt = Date.now();
     this.permissionWaiters.set(permissionId, {
-      sessionId: params.sessionId,
+      identity,
+      sessionId: identity.sessionId,
+      optionIds: new Set(entry.options.map((o) => o.optionId)),
       resolve: deferred.resolve,
       reject: deferred.reject,
     });
 
-    this._emitSessionEvent(params.sessionId, { type: "permission", permission: entry });
     void this._writeTurnEvent(session, "waiting_permission", {
-      summary: buildTurnSummary(session, session.activeTurn?.turnStartIndex || 0),
+      summary: buildTurnSummary(session, session.activeTurn.turnStartIndex),
     });
-
+    this._emitSessionEvent(params.sessionId, { type: "permission", permission: structuredClone(entry) });
     return deferred.promise;
   }
 
-  /**
-   * 响应正在挂起的权限审批请求。
-   */
-  async respondPermission({ permissionId, optionId, cancel = false }) {
-    const waiter = this.permissionWaiters.get(permissionId);
-    if (!waiter) {
-      throw new Error(`未找到待审批请求: ${permissionId}`);
+  // 终态统一撤销未决请求，避免旧审批泄漏到下一回合。
+  _cancelPendingPermissions(session) {
+    for (const { permissionId } of session.pendingPermissions) {
+      this.permissionWaiters.get(permissionId)?.resolve({ outcome: { outcome: "cancelled" } });
+      this.permissionWaiters.delete(permissionId);
+      this._removeDelegateMarker(permissionId);
     }
-    const session = this.sessions.get(waiter.sessionId);
-    if (session) {
-      session.pendingPermissions = session.pendingPermissions.filter(
-        (p) => p.permissionId !== permissionId,
-      );
-      if (session.pendingPermissions.length === 0 && session.status === "waiting_permission") {
-        session.status = session.activeTurn ? "running" : "idle";
-        if (session.status === "running") {
-          void this._writeTurnEvent(session, "running");
-        }
-      }
-      session.updatedAt = Date.now();
-    }
-    this.permissionWaiters.delete(permissionId);
-    if (this.dataDir) {
-      const markerPath = path.join(this.dataDir, "watches", `delegated_${toSafeEventFileName(permissionId)}`);
-      void fsp.unlink(markerPath).catch(() => {});
-    }
-
-    if (cancel) {
-      waiter.resolve({ outcome: { outcome: "cancelled" } });
-      return { permissionId, outcome: "cancelled" };
-    }
-    if (!optionId) {
-      throw new Error("必须提供 optionId 或设置 cancel=true");
-    }
-    waiter.resolve({
-      outcome: {
-        outcome: "selected",
-        optionId,
-      },
-    });
-    return { permissionId, outcome: "selected", optionId };
+    session.pendingPermissions = [];
   }
 
-  /**
-   * 用户在倒计时内主动接管审批，取消当前请求的自动代理审批倒计时。
-   */
+  _removeDelegateMarker(permissionId) {
+    if (!this.dataDir) return;
+    const marker = path.join(this.dataDir, "watches", "delegated_" + toSafeEventFileName(permissionId));
+    void fsp.unlink(marker).catch(() => {});
+  }
+
+  // 兼容只传随机 ID 的旧客户端。附带的每个归属字段都必须与服务端创建记录一致。
+  async respondPermission({ permissionId, optionId, cancel = false, ...context }, fromPanel = false) {
+    if (!permissionId || typeof permissionId !== "string") throw new Error("缺少审批 ID");
+    const waiter = this.permissionWaiters.get(permissionId);
+    if (!waiter) return { permissionId, outcome: "already_resolved", status: "already_resolved" };
+    const session = this.sessions.get(waiter.sessionId);
+    const entry = session?.pendingPermissions.find((p) => p.permissionId === permissionId);
+    const id = waiter.identity;
+    if (!entry || !session.live || session.status !== "waiting_permission" ||
+        session.activeTurn?.turnId !== id.turnId || session.sessionId !== id.sessionId ||
+        id.bridgeInstanceId !== this.bridgeInstanceId || id.eventSeq > session.eventSeq ||
+        Object.keys(id).some((k) => entry[k] !== id[k] ||
+          (context[k] !== undefined && context[k] !== id[k]))) {
+      throw new Error("审批请求归属不匹配");
+    }
+    if (entry.holdAutoDelegate && !fromPanel) throw new Error("用户已接管该审批，请在侧边栏处理");
+    if (typeof cancel !== "boolean" || (cancel ? optionId !== undefined :
+        typeof optionId !== "string" || !optionId || !waiter.optionIds.has(optionId))) {
+      throw new Error("必须选择当前请求的有效 optionId 或单独设置 cancel=true");
+    }
+
+    // 校验到消费期间不让出执行权。先排队发布新状态，再唤醒 ACP，避免覆盖下一条请求。
+    this.permissionWaiters.delete(permissionId);
+    session.pendingPermissions = session.pendingPermissions.filter((p) => p !== entry);
+    session.status = session.pendingPermissions.length ? "waiting_permission" : "running";
+    session.updatedAt = Date.now();
+    this._removeDelegateMarker(permissionId);
+    const written = this._writeTurnEvent(session, session.status, {
+      summary: buildTurnSummary(session, session.activeTurn.turnStartIndex),
+    });
+    const outcome = cancel ? { outcome: "cancelled" } : { outcome: "selected", optionId };
+    waiter.resolve({ outcome });
+    await written;
+    return { permissionId, ...outcome };
+  }
+
+  // 重新核对实时状态，防止侧边栏依据过期快照通知宿主。
+  claimPanelDelegation(permissionId) {
+    const waiter = this.permissionWaiters.get(permissionId);
+    const session = this.sessions.get(waiter?.sessionId);
+    const p = session?.pendingPermissions.find((item) => item.permissionId === permissionId);
+    if (!p || !session.live || p.turnId !== session.activeTurn?.turnId ||
+        p.holdAutoDelegate || !p.delegateAt || Date.now() < p.delegateAt || p.delegatedByHost) return false;
+    if (this.dataDir) {
+      const dir = path.join(this.dataDir, "watches");
+      fs.mkdirSync(dir, { recursive: true });
+      if (!claimDelegation(dir, p)) return false;
+    }
+    p.delegatedByHost = true;
+    return true;
+  }
+
+  // 用户接管后取消倒计时，并撤销已发布的委托标记。
   async holdPermissionAutoDelegate({ permissionId }) {
     const waiter = this.permissionWaiters.get(permissionId);
     if (!waiter) {
@@ -2177,6 +2247,8 @@ export class CodexAcpBridge {
       const target = (session.pendingPermissions || []).find((p) => p.permissionId === permissionId);
       if (target) {
         target.holdAutoDelegate = true;
+        target.delegatedByHost = false;
+        this._removeDelegateMarker(permissionId);
         target.delegateAt = null;
         target.delegateAfterMs = 0;
       }
@@ -2194,6 +2266,18 @@ export class CodexAcpBridge {
    * 确保指定会话已在当前 ACP 连接中激活（历史会话优先尝试 load 回放记录，已有内存记录时走 resume）。
    */
   async ensureLiveSession(sessionId) {
+    // 并发恢复共享同一个结果，禁止在原权限模式恢复之前开始新回合。
+    if (this.restoringSessions.has(sessionId)) return this.restoringSessions.get(sessionId);
+    const restoring = this._restoreSession(sessionId);
+    this.restoringSessions.set(sessionId, restoring);
+    try {
+      return await restoring;
+    } finally {
+      this.restoringSessions.delete(sessionId);
+    }
+  }
+
+  async _restoreSession(sessionId) {
     const conn = await this.ensureConnected();
     const existing = this.sessions.get(sessionId);
     if (existing && existing.live) {
@@ -2209,8 +2293,26 @@ export class CodexAcpBridge {
       );
     }
     const cwd = persisted.cwd || this.defaultCwd;
-    const hasTimeline = Boolean(existing && existing.timeline.length > 0);
+    // 在重放更新前捕获原有效模式，恢复时不套用新建会话的全局默认值。
+    const savedMode = persisted.modes?.currentModeId ?? persisted.currentModeId;
     let resp;
+    const restoreMode = async (record) => {
+      record.requestedMode = persisted.requestedMode ?? savedMode ?? null;
+      if (savedMode && (record.modes?.currentModeId !== savedMode || !resp?.modes?.currentModeId)) {
+        try {
+          await conn.agent.request(AGENT_METHODS.session_set_mode, { sessionId, modeId: savedMode });
+          record.modes.currentModeId = savedMode;
+          this._syncConfigOptionFromMode(record, savedMode);
+        } catch (err) {
+          record.live = false;
+          record.modes.currentModeId = savedMode;
+          throw err;
+        }
+      }
+      record.live = true;
+      return record;
+    };
+    const hasTimeline = Boolean(existing && existing.timeline.length > 0);
     if (!hasTimeline) {
       const record =
         existing ||
@@ -2231,6 +2333,8 @@ export class CodexAcpBridge {
           rolloutPath: persisted.rolloutPath ?? null,
           preserveActiveSession: true,
         });
+      record.live = false;
+      record.eventSeq = Math.max(record.eventSeq, persisted.eventSeq || 0);
       if (!record.lastTurnId && persisted.lastTurnId) record.lastTurnId = persisted.lastTurnId;
       if (!record.lastTurnSummary && persisted.lastTurnSummary) {
         record.lastTurnSummary = structuredClone(persisted.lastTurnSummary);
@@ -2249,7 +2353,6 @@ export class CodexAcpBridge {
         });
       }
       this._finalizeStreaming(record);
-      record.live = true;
       if (resp?.modes?.currentModeId || resp?.modes?.availableModes?.length) {
         record.modes = {
           currentModeId: resp.modes.currentModeId || record.modes?.currentModeId || null,
@@ -2272,7 +2375,7 @@ export class CodexAcpBridge {
         record.configOptions = structuredClone(resp.configOptions);
       }
       this._syncModeModelFromConfigOptions(record);
-      return record;
+      return restoreMode(record);
     }
 
     try {
@@ -2300,12 +2403,11 @@ export class CodexAcpBridge {
       }
     }
     this._finalizeStreaming(existing);
-    existing.live = true;
     if (resp?.modes) existing.modes = structuredClone(resp.modes);
     if (resp?.models) existing.models = structuredClone(resp.models);
     if (resp?.configOptions) existing.configOptions = structuredClone(resp.configOptions);
     this._syncModeModelFromConfigOptions(existing);
-    return existing;
+    return restoreMode(existing);
   }
 
   /**
@@ -2388,7 +2490,8 @@ export class CodexAcpBridge {
     });
     this._syncModeModelFromConfigOptions(record);
 
-    const effectiveMode = modeId || this.pluginSettings?.defaultModeId;
+    const effectiveMode = modeId ?? this.pluginSettings?.defaultModeId;
+    record.requestedMode = effectiveMode ?? null;
     if (effectiveMode) {
       const availableModes = Array.isArray(record.modes?.availableModes)
         ? record.modes.availableModes
@@ -2754,6 +2857,9 @@ export class CodexAcpBridge {
         rolloutPath: effectiveRolloutPath,
         live: false,
         status: rolloutCtx?.lastError ? "error" : "idle",
+        eventSeq: persisted.eventSeq ?? 0,
+        requestedMode: persisted.requestedMode ?? persisted.currentModeId ?? null,
+        effectiveMode: persisted.currentModeId ?? null,
         modes: { currentModeId: persisted.currentModeId ?? null, availableModes: [] },
         models: { currentModelId: persisted.currentModelId ?? null, availableModels: [] },
         configOptions: this._buildFallbackConfigOptions(persisted, isOtherAccount),
@@ -2773,7 +2879,7 @@ export class CodexAcpBridge {
         ? session.timeline.slice(-maxTimelineItems)
         : session.timeline;
     let rolloutError = null;
-    if ((timeline.length === 0 || !session.lastError) && effectiveRolloutPath) {
+    if ((timeline.length === 0 || (!session.live && !session.lastError)) && effectiveRolloutPath) {
       const rolloutCtx = extractRolloutHandoverContext(effectiveRolloutPath);
       if (timeline.length === 0 && rolloutCtx?.previewTimeline?.length) {
         timeline = rolloutCtx.previewTimeline.slice(-maxTimelineItems);
@@ -2816,6 +2922,9 @@ export class CodexAcpBridge {
       live: session.live,
       watchedByHost: watchedSet.has(session.sessionId),
       status: effectiveStatus,
+      eventSeq: session.eventSeq,
+      requestedMode: session.requestedMode ?? session.modes?.currentModeId ?? null,
+      effectiveMode: session.modes?.currentModeId ?? null,
       modes: structuredClone(session.modes),
       models: structuredClone(session.models),
       configOptions: this._buildFallbackConfigOptions(session, isOtherAccount),
@@ -2834,7 +2943,7 @@ export class CodexAcpBridge {
   /**
    * 从指定会话的内存时间线与本地 rollout 文件提取完整交接上下文，供 Antigravity 主导跨账号续跑或故障接力。
    */
-  async prepareHandover({ sessionId } = {}) {
+  async prepareHandover({ sessionId, mode = "compact" } = {}) {
     await this.loadPersistedIndex();
     const targetId = sessionId || this.activeSessionId;
     if (!targetId) {
@@ -2849,20 +2958,14 @@ export class CodexAcpBridge {
     const rolloutCtx = rolloutPath ? extractRolloutHandoverContext(rolloutPath) : null;
 
     const timelineUsers = (snap.timeline || [])
-      .filter((i) => i.kind === "user" && typeof i.text === "string" && i.text.trim())
+      .filter((i) => i.kind === "user" && (!i.steering || i.deliveryStatus === "delivered") &&
+        typeof i.text === "string" && i.text.trim())
       .map((i) => i.text.trim());
     const timelineAssistants = (snap.timeline || [])
       .filter((i) => i.kind === "assistant" && typeof i.text === "string" && i.text.trim())
       .map((i) => i.text.trim());
 
-    const originalGoals =
-      rolloutCtx?.userPrompts?.length > 0
-        ? rolloutCtx.userPrompts
-        : timelineUsers.length > 0
-          ? timelineUsers
-          : snap.lastTurnSummary
-            ? []
-            : [];
+    const originalGoals = rolloutCtx?.userPrompts?.length ? rolloutCtx.userPrompts : timelineUsers;
 
     const assistantUpdates =
       rolloutCtx?.assistantMessages?.length > 0
@@ -2902,6 +3005,18 @@ export class CodexAcpBridge {
           ? this.pluginSettings.defaultModelId
           : availableModels[0] || null);
 
+    // 精简模式在拼接冗余历史和账号元数据前返回。
+    if (mode === "compact") {
+      // 有本轮归属时隔离旧回合的验收结论和历史报错，避免把旧成功误报为新任务已完成。
+      const latest = snap.timeline.filter((i) => snap.lastTurnId && i.turnId === snap.lastTurnId);
+      if (latest.length) {
+        const summary = snap.lastTurnSummary ?? buildTurnSummary({ timeline: latest });
+        return compactHandover({ ...snap, timeline: latest }, originalGoals, [summary.assistantText],
+          summary.modifiedFiles || [], snap.lastError, recommendedModelId);
+      }
+      return compactHandover(snap, originalGoals, timelineAssistants.length ? timelineAssistants : assistantUpdates,
+        modifiedFiles, lastError, recommendedModelId);
+    }
     const boundedGoals =
       originalGoals.length <= 5
         ? originalGoals
@@ -2966,7 +3081,7 @@ export class CodexAcpBridge {
   /**
    * 向指定会话发送指令。当 wait=true 时会等待回合结束，但一旦遇到待审批请求或超时会提前返回，避免死锁。
    */
-  async sendPrompt({ sessionId, prompt, images = [], author = "user", wait = true, timeoutMs = 120000 }) {
+  async sendPrompt({ sessionId, prompt, images = [], author = "user", wait = true, timeoutMs = 120000, expectedTurnId, intent }) {
     const cleanImages = normalizeImageAttachments(images);
     const hasText = Boolean(prompt && String(prompt).trim());
     if (!hasText && cleanImages.length === 0) {
@@ -2978,9 +3093,13 @@ export class CodexAcpBridge {
     const session = await this.ensureLiveSession(sessionId);
     this.activeSessionId = session.sessionId;
 
-    // 若当前已有回合在运行，优先走 _session/steering 中途引导
+    // 将当前回合固定到第二次异步检查，避免引导落入下一回合。
+    if (!session.activeTurn && (intent === "steer_only" || expectedTurnId)) {
+      return { sessionId, turnId: expectedTurnId ?? null, status: "turn_already_finished", steered: false };
+    }
     if (session.activeTurn) {
-      return this.steerSession({ sessionId: session.sessionId, prompt, images: cleanImages, author });
+      return this.steerSession({ sessionId, prompt, images: cleanImages, author,
+        expectedTurnId: expectedTurnId ?? session.activeTurn?.turnId });
     }
 
     this._finalizeStreaming(session);
@@ -2996,6 +3115,8 @@ export class CodexAcpBridge {
     session.lastPromptPreview = displayText.trim().slice(0, 120);
     session.timeline.push({
       id: `item_${++this.itemSeq}`,
+      turnId,
+      eventSeq: session.eventSeq + 1,
       kind: "user",
       author,
       text: displayText,
@@ -3013,7 +3134,10 @@ export class CodexAcpBridge {
     const turnStartIndex = session.timeline.length;
 
     // 先落盘 running 状态再发 ACP 请求，保证事件顺序严格不反转
+    // 先占用回合，防止落盘期间第二个派发请求创建并发回合。
+    session.activeTurn = { turnId, startedAt, turnStartIndex, starting: true };
     await this._writeTurnEvent(session, "running", { turnId, startedAt, summary: null });
+    if (session.activeTurn?.turnId !== turnId) throw new Error("回合启动期间连接已关闭");
 
     const turnPromise = conn.agent
       .request(AGENT_METHODS.session_prompt, {
@@ -3021,17 +3145,20 @@ export class CodexAcpBridge {
         prompt: buildPromptBlocks(prompt, cleanImages),
       })
       .then((resp) => {
+        // 断线或删除后的迟到回调不能覆盖新回合或重新创建旧事件文件。
+        if (session.activeTurn?.turnId !== turnId) return resp;
         this._finalizeStreaming(session);
         const summary = buildTurnSummary(session, turnStartIndex);
         session.lastTurnSummary = summary;
         session.lastStopReason = resp?.stopReason ?? "end_turn";
-        session.status = session.pendingPermissions.length > 0 ? "waiting_permission" : "idle";
+        this._cancelPendingPermissions(session);
+        session.status = "idle";
         session.updatedAt = Date.now();
         session.activeTurn = null;
         this._emitSessionEvent(session.sessionId, { type: "turn_done", response: resp });
         void this._writeTurnEvent(
           session,
-          session.status === "waiting_permission" ? "waiting_permission" : "completed",
+          "completed",
           { turnId, startedAt, stopReason: session.lastStopReason, summary },
         );
         this.savePersistedIndex();
@@ -3041,9 +3168,11 @@ export class CodexAcpBridge {
         return resp;
       })
       .catch((err) => {
+        if (session.activeTurn?.turnId !== turnId) throw err;
         this._finalizeStreaming(session);
         const summary = buildTurnSummary(session, turnStartIndex);
         session.lastTurnSummary = summary;
+        this._cancelPendingPermissions(session);
         session.lastError = err?.message || String(err);
         session.status = "error";
         session.updatedAt = Date.now();
@@ -3075,6 +3204,8 @@ export class CodexAcpBridge {
         turnId,
         status: session.status,
         started: true,
+        requestedMode: session.requestedMode ?? null,
+        effectiveMode: session.modes?.currentModeId ?? null,
         eventFile: this.getTurnEventFilePath(session.sessionId),
         worktree: session.worktree ? structuredClone(session.worktree) : null,
       };
@@ -3083,13 +3214,15 @@ export class CodexAcpBridge {
     // 等待模式：在“回合结束 / 权限审批到达 / 超时”之间竞态返回
     const outcome = await this._awaitTurnOrInterrupt(session, turnPromise, timeoutMs);
     const snapshot = await this.getSessionSnapshot(session.sessionId);
-    const turnSummary = buildTurnSummary(session, turnStartIndex);
-    const turnItems = session.timeline.slice(turnStartIndex);
+    const turnSummary = buildTurnSummary(session, turnStartIndex, turnId);
+    const turnItems = session.timeline.filter((i) => i.turnId === turnId);
 
     return {
       sessionId: session.sessionId,
       turnId,
       outcome: outcome.kind,
+      requestedMode: snapshot.requestedMode,
+      effectiveMode: snapshot.effectiveMode,
       status: snapshot.status,
       stopReason: snapshot.lastStopReason,
       assistantText: turnSummary.assistantText,
@@ -3132,7 +3265,7 @@ export class CodexAcpBridge {
   /**
    * 在回合运行中途发送插话引导。
    */
-  async steerSession({ sessionId, prompt, images = [], author = "user" }) {
+  async steerSession({ sessionId, prompt, images = [], author = "user", expectedTurnId }) {
     const cleanImages = normalizeImageAttachments(images);
     const hasText = Boolean(prompt && String(prompt).trim());
     if (!hasText && cleanImages.length === 0) {
@@ -3141,8 +3274,16 @@ export class CodexAcpBridge {
     const conn = await this.ensureConnected();
     const session = await this.ensureLiveSession(sessionId);
     const displayText = hasText ? String(prompt) : `（附带 ${cleanImages.length} 张图片）`;
-    session.timeline.push({
+    const turnId = session.activeTurn?.turnId;
+    if (!turnId || (expectedTurnId && turnId !== expectedTurnId)) {
+      return { sessionId, turnId: expectedTurnId ?? null, steered: false, status: "turn_already_finished" };
+    }
+    if (session.activeTurn.starting) throw new Error("回合正在启动，请稍后再引导");
+    const item = {
       id: `item_${++this.itemSeq}`,
+      turnId,
+      eventSeq: ++session.eventSeq,
+      deliveryStatus: "pending",
       kind: "user",
       author,
       steering: true,
@@ -3157,13 +3298,21 @@ export class CodexAcpBridge {
         : {}),
       createdAt: Date.now(),
       updatedAt: Date.now(),
-    });
-    session.updatedAt = Date.now();
-    await conn.agent.request("_session/steering", {
-      sessionId: session.sessionId,
-      prompt: buildPromptBlocks(prompt, cleanImages),
-    });
-    return { sessionId: session.sessionId, steered: true, status: session.status };
+    };
+    session.timeline.push(item);
+    try {
+      await conn.agent.request("_session/steering", {
+        sessionId, prompt: buildPromptBlocks(prompt, cleanImages),
+      });
+      item.deliveryStatus = "delivered";
+      return { sessionId, turnId, steered: true, status: session.status };
+    } catch (err) {
+      item.deliveryStatus = "failed";
+      throw err;
+    } finally {
+      item.updatedAt = session.updatedAt = Date.now();
+      item.eventSeq = ++session.eventSeq;
+    }
   }
 
   /**
@@ -3175,9 +3324,20 @@ export class CodexAcpBridge {
     if (!session) {
       throw new Error(`未找到会话: ${sessionId}`);
     }
-    await conn.agent.notify(AGENT_METHODS.session_cancel, {
-      sessionId: session.sessionId,
-    });
+    // 有些适配器会等待权限回调完成后才返回取消结果，不能让两端互相等待。
+    const turn = session.activeTurn;
+    if (turn) {
+      turn.cancelling = true;
+      this._cancelPendingPermissions(session);
+      session.status = "running";
+      void this._writeTurnEvent(session, "running");
+    }
+    try {
+      await conn.agent.notify(AGENT_METHODS.session_cancel, { sessionId: session.sessionId });
+    } catch (err) {
+      if (turn) turn.cancelling = false;
+      throw err;
+    }
     return { sessionId: session.sessionId, cancelled: true };
   }
 
@@ -3195,6 +3355,7 @@ export class CodexAcpBridge {
       });
       if (!session.modes) session.modes = { currentModeId: null, availableModes: [] };
       session.modes.currentModeId = modeId;
+      session.requestedMode = modeId;
       this._syncConfigOptionFromMode(session, modeId);
     }
 
@@ -3296,6 +3457,10 @@ export class CodexAcpBridge {
           }
         }
       }
+    }
+    if (session) {
+      this._cancelPendingPermissions(session);
+      session.activeTurn = null;
     }
     this.sessions.delete(sessionId);
     this.persistedIndex.delete(sessionId);
@@ -3460,6 +3625,8 @@ export class CodexAcpBridge {
     this.permissionWaiters.clear();
     for (const session of this.sessions.values()) {
       session.live = false;
+      this._cancelPendingPermissions(session);
+      session.activeTurn = null;
     }
     if (this.connection) {
       this.connection.close();

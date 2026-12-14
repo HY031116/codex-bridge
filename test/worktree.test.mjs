@@ -34,6 +34,11 @@ test("Git Worktree 隔离创建、状态差异检视与清理流程", async () =
     git(["add", "README.md"], repoDir);
     git(["commit", "-m", "chore: initial commit"], repoDir);
 
+    // 两个未跟踪文件不能折叠成一个目录，也不能混入新工作树。
+    const baseCommit = git(["rev-parse", "HEAD"], repoDir).trim();
+    await fs.mkdir(path.join(repoDir, "draft"));
+    await fs.writeFile(path.join(repoDir, "draft", "a.txt"), "a");
+    await fs.writeFile(path.join(repoDir, "draft", "b.txt"), "b");
     const wt = await createIsolatedWorktree({
       repoDir,
       dataDir,
@@ -41,6 +46,10 @@ test("Git Worktree 隔离创建、状态差异检视与清理流程", async () =
       branch: "codex/test-isolation",
     });
     assert.equal(wt.branch, "codex/test-isolation");
+    assert.equal(wt.sourceDirty, true);
+    assert.equal(wt.sourceUncommittedFilesCount, 2);
+    assert.equal(wt.baseCommit, baseCommit);
+    await assert.rejects(fs.access(path.join(wt.worktreePath, "draft")), { code: "ENOENT" });
     assert.ok(wt.worktreePath.startsWith(path.join(dataDir, "worktrees")));
 
     // 在隔离 worktree 内修改文件，不应影响主仓库工作区
@@ -50,6 +59,8 @@ test("Git Worktree 隔离创建、状态差异检视与清理流程", async () =
 
     const status = await getWorktreeStatus(wt);
     assert.equal(status.exists, true);
+    assert.equal(status.baseCommit, baseCommit);
+    assert.equal(status.sourceUncommittedFilesCount, 2);
     assert.match(status.statusShort, /M README\.md/);
     assert.match(status.workingDiffStat, /README\.md/);
 

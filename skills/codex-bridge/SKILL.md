@@ -3,51 +3,50 @@ name: codex-bridge
 description: Use when collaborating with OpenAI Codex or when the user asks to open, inspect, continue, or review tasks in the Codex side-pane console (`codex-bridge`).
 ---
 
-# Codex Bridge 现代异步协作规范
+# Codex Bridge 异步开发协作
 
-`codex-bridge` 基于 ACP（Agent Client Protocol）向 Antigravity 与侧边栏 UI 暴露共享 Codex 会话池，支持**事件驱动异步唤醒**、**多任务并行（Fan-out / Fan-in）**、**Git Worktree 目录隔离**以及**中途纠偏（Steer）**。
+Antigravity 和侧边栏共享 Codex 会话。适合代码审查、独立排查、实现与验证、分工协作和断点接力。用户需要查看或接管会话时，使用 `codex_open_panel` 打开控制台。
 
-## 何时使用
+## 派发与监听
 
-- 用户要求让 Codex 协助代码审查、独立排查、并行写测试/重构，或接续侧边栏中已有的 Codex 会话。
-- 用户要求打开 Codex 控制台（`codex_open_panel`）。
+- 新任务可一次调用 `codex_send_prompt`，传入当前工作区 `cwd` 和 `title` 或 `newSession: true`。不指定会话或新建参数时可能复用活跃会话。已有任务请传 `sessionId`。
+- 可以按「目标、范围、约束、验收、交付」组织指令。模板完全可选，简短问题直接提问即可。已有证据和待验证假设分开写，优先给出文件路径和函数名。
+- 默认异步派发。保存 `sessionId` 和 `turnId`，用 `run_command` 在后台运行返回的 `waitCommand`（`WaitMsBeforeAsync: 500`），随后继续其他工作。不要反复轮询 `codex_get_session`。短问答可选 `wait: true`。
+- 并行任务可通过多个 `--session` 合并监听。`--mode any` 等任一完成，`--mode all` 等全部结束。两者都可因需要处理的审批提前唤醒。单会话用 `--turn` 避免旧回合通知。
+- 中途纠偏只发送变化量。使用 `codex_send_prompt({ sessionId, expectedTurnId: turnId, intent: "steer_only", prompt })`。收到 `turn_already_finished` 时先看交付结果，再判断是否需要新任务。时间线中的 `deliveryStatus` 区分待投递、已送达和失败，只有 `delivered` 表示投递成功。
 
-## 核心协作工作流
+## 权限与审批
 
-### 1. 默认异步事件驱动流（省往返、不原地干等）
-- **一键新建并派发中长任务**：直接调用 `codex_send_prompt`（可同时传 `cwd`、`title`、`isolateWorktree`、`modeId: "read-only"` 等参数，无需先调一次 `codex_start_session` 再发 prompt，直接省掉一轮模型往返！），默认 `wait: false` 秒级返回 `sessionId`、`turnId` 与 `waitCommand`。
-- **挂起零 Token 唤醒**：立刻用 `run_command`（设置 `WaitMsBeforeAsync: 500`）在后台运行工具返回的 `waitCommand`：
-  - 然后你**可以立刻继续推进自己的工作**（或告知用户已派发任务并等待通知），**严禁循环轮询 `codex_get_session`**。
-  - 当 Codex **完成**、**卡在安全审批**或**发生异常**时，后台进程会立刻退出并输出结构化交接摘要，系统会自动唤醒你。
-- **快问例外**：只有明确几秒内即可完成的纯咨询/极小问题，才传 `wait: true` 同步等待。
+- 新建会话省略 `modeId` 时继承项目或全局配置。只读分析可显式传 `read-only`，指定 `workspace-write` 等模式时核对 `requestedMode` 和 `effectiveMode`。若实际权限与约定不符，先纠正再继续。恢复时沿用原会话模式。
+- 宽限期到期仅表示需要评估。只处理通知明确列出的委托项。用户选择「我来处理」后由侧边栏处理，未到期、已通知和其他回合的请求不得一并响应。
+- 用 `codex_get_session({ sessionId, view: "permissions" })` 核对完整操作、目标、权限范围与可选项。若返回 `truncated` 则增大 `maxChars`。命令名称、摘要、构建或测试标签均不能单独证明可以批准。
+- 仅对用户已授权且影响明确的操作调用 `codex_respond_permission`。传请求自己的 `permissionId` 及实际提供的单次 `optionId`，建议同时传该项的 `bridgeInstanceId / sessionId / turnId / eventSeq`。取消只传 `cancel: true` 和身份字段。收到 `already_resolved` 无需重试。
+- 涉及不可逆操作、权限扩大、敏感数据或外部发送时，核对明确授权，信息不足交用户确认。普通人工审批只展示给用户。处理或转交后，立即用通知中的 `--skip-permission` 命令后台续听，不重复发送任务。
 
-### 2. 多任务并行（Fan-out / Fan-in）
-- 可以同时创建并派发多个独立 Codex 会话（例如一个 `read-only` 审查安全，一个隔离 worktree 补写测试）。
-- 将多个 `--session` 合并到一次 `wait-turn.mjs` 调用中：
-  - `--mode any`：任一会话完成或触发审批即刻唤醒（适合流水线接力）；
-  - `--mode all`：任一会话触发审批立即唤醒，否则等所有会话全部完成后汇总返回。
+### 本地规则和合并通知
 
-### 3. 读写分离、默认权限与 Git Worktree 隔离（防并发冲突）
-- **默认沿用自动执行（`agent`）**：写入类任务直接调用 `codex_send_prompt`（或 `codex_start_session`）时**不要传 `modeId: "workspace-write"`**（保持省略即可自动沿用插件设置的 `agent` 自动安全审查模式；除非用户明确要求每步确认才使用 `workspace-write`）。
-- **只读审查/分析**：传入 `modeId: "read-only"`，与主 Agent 零冲突并行工作。
-- **双写并发（避免互相覆盖代码）**：当主 Agent 也要修改当前仓库时，直接在 `codex_send_prompt`（或 `codex_start_session`）中传入 `isolateWorktree: true`（可选 `worktreeBranch`、`title`），为 Codex 自动开辟独立的临时 Git Worktree 分支。
-- **验收与清理**：Codex 完成后，调用 `codex_worktree(sessionId, action: "status")` 检视 diff 与提交；合并或采纳完毕后，调用 `codex_worktree(sessionId, action: "cleanup", deleteBranch: true)` 释放临时目录。
+- 宿主环境变量 `CODEX_BRIDGE_PERMISSION_POLICY` 接受 JSON 配置，`mode` 为 `off`、`observe`（默认）或 `enforce`。观察模式只累计分类，不改变授权。用 `codex_permission_stats` 读取进程内匿名计数，重启清零。智能体不能自行更改宿主策略。
+- 显式启用执行模式时，只有宿主 `readFiles` 数组逐个授权的规范绝对路径、目录内普通文件、完整匹配的结构化 `read_file` 和明确单次选项才可自动批准。只读模式的结构化写操作会被拒绝。复杂命令、构建和测试继续走审批。宿主必须确认适配器语义及底层访问隔离，无法确认时保持观察模式。
+- `wait-turn.mjs --merge-ms 250` 默认在首项可通知后等待 250 毫秒合并多会话到期项，设为 0 可关闭。重新读取最新状态后才通知。可用 `codex_resolve_permissions({ decisions: [...] })` 提交最多 32 条独立决议，每条沿用单项响应字段。逐项检查 `results`，解决错误项后只启动一条续听命令。
 
-### 4. 中途纠偏（Steer）、审批超时委托与不断线机制
-- **中途纠偏**：任务进行中若发现方向需要微调，直接对同一个 `sessionId` 再次调用 `codex_send_prompt`，底层会自动走 `_session/steering` 注入引导，无需中断重启。
-- **审批超时委托（默认 10s 用户宽限期）**：当收到 `[Codex 审批超时委托]` 时，说明用户在 10 秒内未手动处理，请按操作风险等级代理审批：
-  - **常规安全开发操作**（读写工作区文件、编译、跑测试、只读查询等）：直接调用 `codex_respond_permission` 批准放行（优先 `allow_once`），并立刻后台挂起 `wait-turn.mjs` 继续监听任务完成；
-  - **高危不可逆操作**（删除目录/数据、`git reset --hard` / 强推、访问敏感凭据、向外部未知地址发送数据等）：**严禁私自批准**，向用户清晰告警说明风险，并立刻用 `run_command`（`WaitMsBeforeAsync: 500`）启动通知里附带的 `--skip-permission` 续听命令等用户拍板。
-- **普通 `waiting_permission` 不断线**：若用户主动点击“我来处理”或关闭了超时委托，收到普通 `waiting_permission` 唤醒时请展示 `permissionId`、`toolCall` 与可选项，并立刻启动 `--skip-permission` 续听命令，等用户自己点放行或回复确认。
-- **职责分工（减少审批打断）**：让 Codex 专注读写工作区文件与本地分析；涉及宿主专属 MCP（如 UE 编辑器控制、PIE 与截图验收）时优先由 Antigravity 原生调用，避免让 Codex 在终端拼 `curl`/`Invoke-WebRequest` 反复触发命令审批。
+## 工作区与验收
 
-### 5. 工作区对齐与结构化交接
-- 调用 `codex_open_panel`、`codex_start_session` 或 `codex_send_prompt` 时务必传入当前对话的工作区 `cwd`。
-- 向用户汇报结果时，优先提炼结论、改动文件与验证状态，并附上 `sessionId` 方便用户在侧边栏随时接管。
+- 优先明确写入负责人、独立验证人和宿主专属操作的负责人。多人并行修改可在新会话指定 `isolateWorktree: true`，按需指定 `worktreeBranch`。
+- 新工作树基于 `baseCommit`。若 `sourceDirty` 为真，源目录的 `sourceUncommittedFilesCount` 个未提交文件不会自动带入。先核对依赖和基线。工作树隔离修改，权限仍由执行环境控制。
+- `codex_worktree({ sessionId, action: "status" })` 查看差异。确认成果已采纳并获准清理后再用 `cleanup`。未获得授权时保留未合并分支及未提交内容。
 
-### 6. 跨账号与断点接力（Antigravity 主管续跑）
-- **侧边栏默认随账号切换**：切换 Codex 账号并重连后，侧边栏默认仅展示当前账号的会话；开启「显示其他账号」可查看旧账号未完成任务，但**禁止在新账号下对旧账号 `sessionId` 直接续跑**（Codex 底层带有 `account_scoped` 绑定）。
-- **由 Antigravity 主管接力**：当收到 `[Codex 跨账号接力请求]` 或原 Codex 任务因额度耗尽（`usage limit`）/切号中断时：
-  1. 调用 `codex_prepare_handover({ sessionId })` 从原会话时间线与本地 rollout 文件提取**原始任务目标、已完成进度、改动文件、worktree 与中断原因**；
-  2. 核对当前工作区或 git 状态，避免重复执行已完成步骤；
-  3. 在当前新账号下调用 `codex_start_session`（沿用原 `cwd` 或 worktree 路径，并选用新账号支持的有效模型）+ `codex_send_prompt` 下发精炼的续跑任务书，并挂起 `wait-turn.mjs` 后台监听。
+## 交接与下钻
+
+默认交接卡按五行展示结论、改动、验证证据、风险和下一步。模型可直接按此格式交付，普通回复由 Bridge 提取。回合结束不保证验证通过。
+
+```text
+RESULT 已修复解析错误
+CHANGES 修改解析器和对应测试
+VERIFY 单元测试 8/8 通过
+RISKS 尚未执行集成测试
+NEXT 执行集成验证
+```
+
+`codex_get_session` 的 `view` 可选 `card`（默认）、`status`、`permissions`、`files`、`verification`、`final`、`timeline`、`full`。可传 `turnId` 定位回合，`afterEventSeq` 获取游标后的时间线更新，`maxTimelineItems` 和 `maxChars` 控制体积。历史不足时可能返回 `turn_not_found`。仅在确需完整快照时使用 `full`。
+
+跨账号或中断时，先用 `codex_prepare_handover({ sessionId })` 获取精简目标、修订、范围、进度、验证、阻塞和下一步。需要原始历史才指定 `mode: "full"`，其中可能包含账号及本地路径。核对实际工作区及最新有效指令。跨账号不可直接恢复旧会话，应在新账号下沿用原工作目录或工作树新建会话，选择可用模型并续听。

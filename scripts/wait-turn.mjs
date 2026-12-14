@@ -1,8 +1,9 @@
 // 零 Token 异步回合等待脚本：监听 codex-bridge 写入的事件文件，在任务完成、需要权限审批或出错时立刻退出并输出结构化交接摘要。
 import fs from "node:fs";
+import { cardText, turnCard } from "../server/turn-card.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { toSafeEventFileName } from "../server/acp-client.mjs";
+import { claimDelegation, toSafeEventFileName } from "../server/acp-client.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,6 +22,7 @@ function parseArgs(argv) {
   let mode = "any";
   let timeoutSec = 1800;
   let jsonOutput = false;
+  let mergeMs = 250;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -58,6 +60,9 @@ function parseArgs(argv) {
     } else if (arg.startsWith("--timeout=")) {
       const n = Number(arg.slice("--timeout=".length));
       if (Number.isFinite(n) && n > 0) timeoutSec = n;
+    } else if (arg === "--merge-ms" || arg.startsWith("--merge-ms=")) {
+      const n = Number(arg === "--merge-ms" ? argv[++i] : arg.slice("--merge-ms=".length));
+      if (Number.isFinite(n)) mergeMs = Math.max(0, Math.min(2000, Math.round(n)));
     } else if (arg === "--json") {
       jsonOutput = true;
     }
@@ -71,6 +76,7 @@ function parseArgs(argv) {
     mode: mode === "all" ? "all" : "any",
     timeoutSec,
     jsonOutput,
+    mergeMs,
   };
 }
 
@@ -89,48 +95,38 @@ function readEvent(filePath) {
   }
 }
 
-function getActivePendingPermissions(evt, skipPermissions = new Set()) {
-  const perms = Array.isArray(evt?.pendingPermissions) ? evt.pendingPermissions : [];
-  if (skipPermissions.size === 0) return perms;
-  return perms.filter((p) => !p?.permissionId || !skipPermissions.has(p.permissionId));
+// 每条审批独立分类。旧事件没有实例标识时仍支持单次通知。
+function classify(evt, p, now) {
+  const id = p.permissionId;
+  if (!id || opts.skipPermissions.has(id) || p.delegatedByHost ||
+      fs.existsSync(markerPath(id))) return "alreadyNotified";
+  if (evt.bridgeInstanceId && (p.bridgeInstanceId !== evt.bridgeInstanceId ||
+      p.sessionId !== evt.sessionId || p.turnId !== evt.turnId ||
+      !Number.isSafeInteger(p.eventSeq) || p.eventSeq < 1 || !(p.eventSeq <= evt.eventSeq))) {
+    return "alreadyNotified";
+  }
+  if (p.holdAutoDelegate || !Number.isFinite(p.delegateAt) || !(p.delegateAfterMs > 0)) return "manual";
+  return p.delegateAt > now ? "gracePending" : "delegated";
 }
 
-/**
- * 计算审批宽限倒计时剩余毫秒数；若已有到期或无需等待的审批则返回 0，仍在宽限期内则返回正数毫秒。
- */
-function getPermissionGraceRemainingMs(evt, skipPermissions = new Set(), now = Date.now()) {
-  if (!evt || evt.status !== "waiting_permission") return 0;
-  const activePerms = getActivePendingPermissions(evt, skipPermissions);
-  if (activePerms.length === 0) return 0;
-  let minRemaining = Infinity;
-  for (const p of activePerms) {
-    if (p?.holdAutoDelegate || !Number.isFinite(p?.delegateAt) || p.delegateAt <= now) {
-      return 0;
-    }
-    minRemaining = Math.min(minRemaining, p.delegateAt - now);
-  }
-  return Number.isFinite(minRemaining) ? Math.max(0, minRemaining) : 0;
+function markerPath(id) {
+  return path.join(watchesDir, "delegated_" + toSafeEventFileName(id));
 }
 
-/**
- * 判断事件是否已到达可唤醒主 Agent 的终态或中断态。
- */
-function isReadyEvent(evt, expectedTurnId, skipPermissions = new Set(), now = Date.now()) {
-  if (!evt || !TERMINAL_STATUSES.has(evt.status)) return false;
-  if (expectedTurnId && evt.turnId && evt.turnId !== expectedTurnId) {
-    return false;
-  }
-  if (evt.status === "waiting_permission") {
-    const activePerms = getActivePendingPermissions(evt, skipPermissions);
-    if (activePerms.length === 0) {
-      return false;
-    }
-    // 审批处于用户处理宽限期内（如 10s 倒计时）时先不唤醒主对话，等超时后再委托 Antigravity
-    if (getPermissionGraceRemainingMs(evt, skipPermissions, now) > 0) {
-      return false;
-    }
-  }
-  return true;
+// 独占创建标记，多个监听者同时到期也只通知一次；用户接管后继续等待其决定。
+function selectPermissions(evt, now) {
+  const groups = { delegated: [], manual: [], gracePending: [], alreadyNotified: [] };
+  for (const p of evt.pendingPermissions || []) groups[classify(evt, p, now)].push(p);
+  const delegated = groups.delegated.filter((p) => claimDelegation(watchesDir, p, now));
+  const manual = groups.manual.filter((p) => !p.holdAutoDelegate);
+  const pendingPermissions = delegated.length ? delegated : manual;
+  if (!pendingPermissions.length) return null;
+  return { ...evt, summary: undefined, pendingPermissions, permissionState: delegated.length ? "delegated" : "manual" };
+}
+
+function isReadyEvent(evt, expectedTurnId) {
+  return evt && (!expectedTurnId || evt.turnId === expectedTurnId) &&
+    TERMINAL_STATUSES.has(evt.status) && evt.status !== "waiting_permission";
 }
 
 /**
@@ -142,6 +138,7 @@ function buildResumeWaitCommand(opts, permIds = []) {
   const parts = [
     `node "${__filename}"`,
     `--data-dir "${normalizedDataDir}"`,
+    `--merge-ms ${opts.mergeMs}`,
     ...opts.sessions.map((s) => `--session "${s}"`),
   ];
   if (opts.sessions.length === 1 && opts.turnId) {
@@ -179,80 +176,34 @@ function formatEventReport(events, timedOut = false, opts = null) {
 
     if (evt.status === "waiting_permission") {
       const perms = Array.isArray(evt.pendingPermissions) ? evt.pendingPermissions : [];
-      const activePerms = getActivePendingPermissions(evt, opts?.skipPermissions || new Set());
-      const now = Date.now();
-      const isAutoDelegated = activePerms.some(
-        (p) =>
-          !p?.holdAutoDelegate &&
-          Number(p?.delegateAfterMs) > 0 &&
-          Number.isFinite(p?.delegateAt) &&
-          now >= p.delegateAt,
-      );
-      lines.push(isAutoDelegated ? "[Codex 审批超时委托] 待审批请求:" : "待审批请求:");
-      if (perms.length === 0) {
-        lines.push("- 会话处于等待审批状态，请调用 codex_get_session 查看详情。");
-      } else {
-        for (const p of perms) {
-          const optText = (p.options || [])
-            .map((o) => `${o.optionId || o.id}(${o.name || o.kind || ""})`)
-            .join(", ");
-          const rawInput = p.toolCall?.rawInput;
-          const cmdOrPath =
-            rawInput && typeof rawInput === "object"
-              ? rawInput.command || rawInput.cmd || rawInput.path || rawInput.file_path || ""
-              : typeof rawInput === "string"
-                ? rawInput
-                : "";
-          const detailSuffix = cmdOrPath ? ` | 目标: ${String(cmdOrPath).slice(0, 240)}` : "";
-          lines.push(
-            `- [${p.permissionId}] ${p.toolCall?.title || p.toolCall?.kind || "敏感操作"}${detailSuffix}${optText ? ` | 可选项: ${optText}` : ""}`,
-          );
-        }
+      const isAutoDelegated = evt.permissionState === "delegated";
+      if (!perms.length) {
+        lines.push("暂无需要主对话处理的审批，继续监听。");
+        blocks.push(lines.join("\n"));
+        continue;
       }
-      const permIds = perms.map((p) => p.permissionId).filter(Boolean);
-      const resumeCmd = opts ? buildResumeWaitCommand(opts, permIds) : "";
+      lines.push(isAutoDelegated ? "[Codex 审批超时委托] 待审批请求:" : "待审批请求:");
+      for (const p of perms) {
+        const optText = (p.options || []).map((o) => o.optionId || o.id).join(", ");
+        const raw = p.toolCall?.rawInput;
+        const detail = typeof raw === "string" ? raw : raw?.command || raw?.cmd || raw?.path || raw?.file_path;
+        const title = String(p.toolCall?.title || p.toolCall?.kind || "敏感操作").slice(0, 100);
+        const suffix = detail ? " | 目标摘要 " + String(detail).slice(0, 240) : "";
+        lines.push(`- [${p.permissionId}] ${title}${suffix} | 可选项 ${optText.slice(0, 160)}`);
+      }
       if (isAutoDelegated) {
         lines.push(
-          "用户在倒计时内未手动处理，现已自动委托给 Antigravity 代理审批：",
-          "1. 若属于常规安全开发操作（读写工作区文件、编译、跑测试、只读检查等），请直接调用 `codex_respond_permission` 批准放行（优先选择 `allow_once`），并立刻在后台重新挂起 `wait-turn.mjs` 继续等待任务完成；",
-          "2. 若涉及不可逆删除、强推 Git 或访问敏感凭据等高危操作，请勿私自放行，向用户告警并在后台挂起下方续听命令：",
+          "核对完整操作及授权后用 codex_respond_permission 单次响应，多项可用 codex_resolve_permissions。信息不足查询 permissions 视图或交用户。",
         );
       } else {
         lines.push(
           "请向用户展示审批说明；无论用户可能在侧边栏直接点放行还是回复确认，请立刻在后台启动以下续听命令（防止侧边栏放行后失联）：",
         );
       }
-      if (resumeCmd) lines.push(resumeCmd);
     } else if (evt.status === "completed") {
-      const summary = evt.summary || {};
-      const files = Array.isArray(summary.modifiedFiles) ? summary.modifiedFiles : [];
-      const cmds = Array.isArray(summary.commandsRun) ? summary.commandsRun : [];
-      if (files.length > 0) {
-        lines.push(`改动文件 (${files.length}): ${files.join(", ")}`);
-      }
-      if (cmds.length > 0) {
-        lines.push(`执行命令 (${cmds.length}): ${cmds.join(" ; ")}`);
-      }
-      if (typeof summary.toolCallsCount === "number" && summary.toolCallsCount > 0) {
-        lines.push(`工具调用数: ${summary.toolCallsCount}`);
-      }
-      const text = String(summary.assistantText || "").trim();
-      if (text) {
-        const maxLen = 3500;
-        const body =
-          text.length > maxLen
-            ? `${text.slice(0, maxLen)}\n...(输出已截断，完整内容请调用 codex_get_session 查看)`
-            : text;
-        lines.push(`回复摘要:\n${body}`);
-      } else {
-        lines.push(`回合已完成（stopReason=${evt.stopReason || "end_turn"}）。`);
-      }
+      lines.push(cardText(turnCard(evt.summary, evt.error, evt.stopReason)));
     } else if (evt.status === "error" || evt.status === "disconnected") {
-      lines.push(`错误信息: ${evt.error || "连接中断或未知错误"}`);
-      const partial = String(evt.summary?.assistantText || "").trim();
-      if (partial) {
-        lines.push(`中断前已输出:\n${partial.slice(0, 1200)}`);
-      }
+      lines.push(cardText(turnCard(evt.summary, evt.error || "连接中断或未知错误", evt.stopReason)));
     } else {
       lines.push(`当前状态仍在运行中，可通过 codex_get_session 查看实时进度。`);
     }
@@ -260,6 +211,9 @@ function formatEventReport(events, timedOut = false, opts = null) {
     blocks.push(lines.join("\n"));
   }
 
+  // 一批通知只需一条续听命令，跳过已报告项，保留仍在宽限期内的请求。
+  const ids = events.flatMap((e) => (e.pendingPermissions || []).map((p) => p.permissionId));
+  if (ids.length && opts) blocks.push(buildResumeWaitCommand(opts, ids));
   return blocks.join("\n\n---\n\n");
 }
 
@@ -300,6 +254,7 @@ let watcher = null;
 let pollTimer = null;
 let timeoutTimer = null;
 let graceTimer = null;
+let mergeDeadline = 0;
 
 function cleanupWatchLock() {
   try {
@@ -348,49 +303,44 @@ function check() {
     graceTimer = null;
   }
   const now = Date.now();
-  const snapshots = targets.map((t) => ({
-    sessionId: t.sessionId,
-    event: readEvent(t.filePath),
-  }));
+  const snapshots = targets.map((t) => {
+    const event = readEvent(t.filePath);
+    return { sessionId: t.sessionId, event: event?.sessionId === t.sessionId ? event : null };
+  });
 
-  // 任何会话触发未跳过且已过宽限期的 waiting_permission 时立刻唤醒，避免多任务等待死锁
-  const waiting = snapshots.find(
-    (s) =>
-      isReadyEvent(s.event, expectedTurn, opts.skipPermissions, now) &&
-      s.event.status === "waiting_permission",
-  );
-  if (waiting) {
-    const nowCheck = Date.now();
-    for (const p of waiting.event?.pendingPermissions || []) {
-      if (
-        p?.permissionId &&
-        !opts.skipPermissions.has(p.permissionId) &&
-        !p.holdAutoDelegate &&
-        Number(p.delegateAfterMs) > 0 &&
-        Number.isFinite(p.delegateAt) &&
-        nowCheck >= p.delegateAt
-      ) {
-        try {
-          const marker = path.join(watchesDir, `delegated_${toSafeEventFileName(p.permissionId)}`);
-          fs.writeFileSync(marker, JSON.stringify({ permissionId: p.permissionId, delegatedAt: nowCheck }), "utf-8");
-        } catch {
-          // 忽略防重标记写入失败
-        }
+  // 窗口从首个到期项开始，后续事件不延长。到期重新读取，期间用户处理的请求不再委托。
+  let nextGraceMs = Infinity;
+  const ready = [];
+  for (const { event } of snapshots) {
+    if (event?.status !== "waiting_permission" || (expectedTurn && event.turnId !== expectedTurn)) continue;
+    for (const p of event.pendingPermissions || []) {
+      const state = classify(event, p, now);
+      if (state === "gracePending") nextGraceMs = Math.min(nextGraceMs, p.delegateAt - now);
+      if (state === "delegated" || (state === "manual" && !p.holdAutoDelegate)) {
+        ready.push(event);
+        break;
       }
     }
-    const out = opts.mode === "all" ? snapshots.map((s) => s.event || { sessionId: s.sessionId, status: "running" }) : [waiting.event];
-    finish(out, false);
-    return;
   }
+  if (ready.length) {
+    if (!mergeDeadline) mergeDeadline = now + opts.mergeMs;
+    if (mergeDeadline > now) {
+      graceTimer = setTimeout(check, mergeDeadline - now);
+      return;
+    }
+    const batch = ready.map((evt) => selectPermissions(evt, now)).filter(Boolean);
+    if (batch.length) return finish(batch, false);
+  }
+  mergeDeadline = 0;
 
   if (opts.mode === "any") {
-    const hit = snapshots.find((s) => isReadyEvent(s.event, expectedTurn, opts.skipPermissions, now));
+    const hit = snapshots.find((s) => isReadyEvent(s.event, expectedTurn));
     if (hit) {
       finish([hit.event], false);
       return;
     }
   } else {
-    const allDone = snapshots.every((s) => isReadyEvent(s.event, expectedTurn, opts.skipPermissions, now));
+    const allDone = snapshots.every((s) => isReadyEvent(s.event, expectedTurn));
     if (allDone) {
       finish(
         snapshots.map((s) => s.event),
@@ -401,12 +351,6 @@ function check() {
   }
 
   // 若存在处于审批宽限期（如 10s 倒计时）的事件，精准预约到期后再检查一次
-  let nextGraceMs = Infinity;
-  for (const s of snapshots) {
-    if (expectedTurn && s.event?.turnId && s.event.turnId !== expectedTurn) continue;
-    const rem = getPermissionGraceRemainingMs(s.event, opts.skipPermissions, now);
-    if (rem > 0) nextGraceMs = Math.min(nextGraceMs, rem);
-  }
   if (Number.isFinite(nextGraceMs) && nextGraceMs > 0) {
     graceTimer = setTimeout(check, nextGraceMs + 40);
   }
@@ -427,9 +371,12 @@ if (!finished) {
   pollTimer = setInterval(check, 800);
 
   timeoutTimer = setTimeout(() => {
-    const fallback = targets.map(
-      (t) => readEvent(t.filePath) || { sessionId: t.sessionId, status: "unknown" },
-    );
+    // 等待进程超时不等同于审批到期，连 JSON 输出也不得泄露未委托项。
+    const fallback = targets.map((t) => {
+      const evt = readEvent(t.filePath);
+      if (!evt || (expectedTurn && evt.turnId !== expectedTurn)) return { sessionId: t.sessionId, status: "unknown" };
+      return { ...evt, pendingPermissions: [] };
+    });
     finish(fallback, true);
   }, opts.timeoutSec * 1000);
 }
