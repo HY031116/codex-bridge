@@ -79,6 +79,20 @@ const el = {
   settingsResetBtn: document.getElementById("settingsResetBtn"),
   settingsCancelBtn: document.getElementById("settingsCancelBtn"),
   settingsSaveBtn: document.getElementById("settingsSaveBtn"),
+  accountsModal: document.getElementById("accountsModal"),
+  accountsCloseBtn: document.getElementById("accountsCloseBtn"),
+  accountsDoneBtn: document.getElementById("accountsDoneBtn"),
+  acctLoginChatGptBtn: document.getElementById("acctLoginChatGptBtn"),
+  acctCancelLoginBtn: document.getElementById("acctCancelLoginBtn"),
+  acctToggleApiKeyBtn: document.getElementById("acctToggleApiKeyBtn"),
+  acctImportCcSwitchBtn: document.getElementById("acctImportCcSwitchBtn"),
+  acctLoginHint: document.getElementById("acctLoginHint"),
+  acctApiKeyForm: document.getElementById("acctApiKeyForm"),
+  acctApiKeyInput: document.getElementById("acctApiKeyInput"),
+  acctApiKeyAliasInput: document.getElementById("acctApiKeyAliasInput"),
+  acctApiKeyCancelBtn: document.getElementById("acctApiKeyCancelBtn"),
+  acctApiKeySaveBtn: document.getElementById("acctApiKeySaveBtn"),
+  acctList: document.getElementById("acctList"),
   headerTitleText: document.getElementById("headerTitleText"),
   headerProjectBadge: document.getElementById("headerProjectBadge"),
   headerWorktreeBadge: document.getElementById("headerWorktreeBadge"),
@@ -194,6 +208,14 @@ const state = {
   rateLimitsLoading: false,
   backendNeedsReload: false,
   reconnecting: false,
+  accountsData: {
+    currentAccountKey: null,
+    hasCcSwitch: false,
+    loginInFlight: false,
+    accounts: [],
+  },
+  accountsBusy: false,
+  editingAccountId: null,
   handoverInFlight: false,
   autoHydratingSessionId: null,
   canMessageHost: false,
@@ -592,6 +614,12 @@ function applyServerSnapshot(payload, meta = null) {
   }
   if (payload.authStatus !== undefined) {
     state.authStatus = payload.authStatus;
+  }
+  if (payload.accountsData && typeof payload.accountsData === "object") {
+    state.accountsData = payload.accountsData;
+    if (el.accountsModal?.classList.contains("open")) {
+      renderAccountsModal();
+    }
   }
   if (payload.currentAccountId !== undefined) {
     state.currentAccountId = payload.currentAccountId;
@@ -1525,6 +1553,7 @@ function renderTimeline() {
           <div class="error-card-msg">${escapeHtml(s.lastError)}</div>
           ${errorTipHtml}
           <div class="error-card-actions">
+            ${isQuotaOrAuthErr && !s.isOtherAccount ? `<button type="button" class="btn" data-open-accounts="1" style="height:26px">切换账号</button>` : ""}
             ${(isQuotaOrAuthErr || state.authStale) && !s.isOtherAccount ? `<button type="button" class="btn" data-reconnect-now="1" style="height:26px">重连并刷新</button>` : ""}
             ${!s.isOtherAccount ? `<button type="button" class="btn danger" data-retry-last="1" style="height:26px">重试</button>` : ""}
             <button type="button" class="btn primary" data-handover-session="${escapeHtml(s.sessionId)}" style="height:26px">${state.canMessageHost ? "交给 Antigravity 接力" : "复制接力上下文"}</button>
@@ -2092,6 +2121,138 @@ function populateSettingsForm() {
 
 function closeSettingsModal() {
   el.settingsModal?.classList.remove("open");
+}
+
+function closeAccountsModal() {
+  el.accountsModal?.classList.remove("open");
+}
+
+function renderAccountsModal() {
+  const data = state.accountsData || {};
+  const list = Array.isArray(data.accounts) ? data.accounts : [];
+  const loginInFlight = Boolean(data.loginInFlight || state.accountsBusy === "login");
+  const busy = Boolean(state.accountsBusy);
+
+  if (el.acctImportCcSwitchBtn) {
+    el.acctImportCcSwitchBtn.style.display = data.hasCcSwitch ? "inline-flex" : "none";
+    el.acctImportCcSwitchBtn.disabled = busy || loginInFlight;
+  }
+  if (el.acctLoginChatGptBtn) {
+    el.acctLoginChatGptBtn.style.display = loginInFlight ? "none" : "inline-flex";
+    el.acctLoginChatGptBtn.disabled = busy;
+  }
+  if (el.acctCancelLoginBtn) {
+    el.acctCancelLoginBtn.style.display = loginInFlight ? "inline-flex" : "none";
+  }
+  if (el.acctLoginHint) {
+    el.acctLoginHint.style.display = loginInFlight ? "block" : "none";
+  }
+  if (el.acctToggleApiKeyBtn) {
+    el.acctToggleApiKeyBtn.disabled = busy || loginInFlight;
+  }
+
+  if (!el.acctList) return;
+  if (list.length === 0) {
+    el.acctList.innerHTML = `<div class="hint">暂未保存任何 Codex 账号，点击上方「+ 登录 ChatGPT 账号」或「+ 添加 API Key」即可添加并切换。</div>`;
+    return;
+  }
+
+  const sourceLabels = {
+    codex: "本地同步",
+    login: "浏览器登录",
+    api_key: "API Key",
+    "cc-switch": "CC Switch",
+  };
+
+  el.acctList.innerHTML = list
+    .map((acct) => {
+      const planBadge = acct.planType
+        ? `<span class="acct-tag">${escapeHtml(acct.planType)}</span>`
+        : "";
+      const activeBadge = acct.isActive
+        ? `<span class="acct-tag active">当前使用</span>`
+        : "";
+      const srcTag = sourceLabels[acct.source]
+        ? `<span>来源: ${escapeHtml(sourceLabels[acct.source])}</span>`
+        : "";
+      const rl = acct.lastRateLimits;
+      const quotaParts = [];
+      if (rl?.primary) quotaParts.push(`${rl.primary.windowLabel} ${rl.primary.leftPercent}%`);
+      if (rl?.secondary) quotaParts.push(`${rl.secondary.windowLabel} ${rl.secondary.leftPercent}%`);
+      const quotaText =
+        quotaParts.length > 0 ? `<span>上次额度: ${escapeHtml(quotaParts.join(" · "))}</span>` : "";
+
+      if (state.editingAccountId === acct.id) {
+        return `
+          <div class="acct-card ${acct.isActive ? "active" : ""}">
+            <div class="acct-info">
+              <input type="text" class="field" data-acct-alias-input="${escapeHtml(acct.id)}" value="${escapeHtml(acct.alias || "")}" placeholder="输入备注名（如 主力 Plus / 备用号）" />
+            </div>
+            <div class="acct-actions">
+              <button type="button" class="btn primary" data-acct-alias-save="${escapeHtml(acct.id)}" style="height:26px">保存</button>
+              <button type="button" class="btn" data-acct-alias-cancel="1" style="height:26px">取消</button>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="acct-card ${acct.isActive ? "active" : ""}">
+          <div class="acct-info">
+            <div class="acct-name-row">
+              <span class="acct-name" title="${escapeHtml(acct.label)}">${escapeHtml(acct.label)}</span>
+              ${activeBadge}
+              ${planBadge}
+            </div>
+            <div class="acct-meta">
+              ${acct.email ? `<span>${escapeHtml(acct.email)}</span>` : ""}
+              ${quotaText}
+              ${srcTag}
+            </div>
+          </div>
+          <div class="acct-actions">
+            ${
+              acct.isActive
+                ? ""
+                : `<button type="button" class="btn primary" data-acct-switch="${escapeHtml(acct.id)}" ${busy ? "disabled" : ""} style="height:26px">切换</button>`
+            }
+            <button type="button" class="btn" data-acct-rename="${escapeHtml(acct.id)}" ${busy ? "disabled" : ""} style="height:26px">备注</button>
+            ${
+              acct.isActive
+                ? ""
+                : `<button type="button" class="btn danger" data-acct-remove="${escapeHtml(acct.id)}" ${busy ? "disabled" : ""} style="height:26px">移除</button>`
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function openAccountsModal() {
+  closePopover();
+  state.editingAccountId = null;
+  if (el.acctApiKeyForm) el.acctApiKeyForm.classList.remove("open");
+  el.accountsModal?.classList.add("open");
+  renderAccountsModal();
+  if (!state.connected) return;
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_accounts",
+      arguments: { action: "list" },
+    });
+    if (res?.structuredContent?.accountsData) {
+      state.accountsData = res.structuredContent.accountsData;
+      renderAccountsModal();
+    }
+  } catch (err) {
+    if (isToolNotFoundError(err)) {
+      state.backendNeedsReload = true;
+      showToast("后台服务尚未更新，请在插件管理中重载 codex-bridge");
+    } else {
+      showToast(err?.message || "读取账号列表失败");
+    }
+  }
 }
 
 async function openSettingsModal() {
@@ -2890,6 +3051,225 @@ if (el.permHoldBtn) {
   };
 }
 
+if (el.accountStatusPill) {
+  el.accountStatusPill.onclick = () => openAccountsModal();
+}
+if (el.accountsCloseBtn) el.accountsCloseBtn.onclick = closeAccountsModal;
+if (el.accountsDoneBtn) el.accountsDoneBtn.onclick = closeAccountsModal;
+if (el.accountsModal) {
+  el.accountsModal.onclick = (e) => {
+    if (e.target === el.accountsModal && !state.accountsBusy) closeAccountsModal();
+  };
+}
+if (el.acctToggleApiKeyBtn && el.acctApiKeyForm) {
+  el.acctToggleApiKeyBtn.onclick = () => {
+    const open = el.acctApiKeyForm.classList.toggle("open");
+    if (open) el.acctApiKeyInput?.focus();
+  };
+}
+if (el.acctApiKeyCancelBtn && el.acctApiKeyForm) {
+  el.acctApiKeyCancelBtn.onclick = () => {
+    el.acctApiKeyForm.classList.remove("open");
+  };
+}
+if (el.acctApiKeySaveBtn) {
+  el.acctApiKeySaveBtn.onclick = async () => {
+    const apiKey = el.acctApiKeyInput?.value.trim() || "";
+    const alias = el.acctApiKeyAliasInput?.value.trim() || "";
+    if (!apiKey) {
+      showToast("请输入 OpenAI API Key");
+      return;
+    }
+    state.accountsBusy = "apikey";
+    renderAccountsModal();
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_accounts",
+        arguments: { action: "add_api_key", apiKey, alias, autoSwitch: true },
+      });
+      if (el.acctApiKeyInput) el.acctApiKeyInput.value = "";
+      if (el.acctApiKeyAliasInput) el.acctApiKeyAliasInput.value = "";
+      el.acctApiKeyForm?.classList.remove("open");
+      if (res?.structuredContent) {
+        applyServerSnapshot(res.structuredContent);
+      }
+      showToast("已添加并切换到新 API Key 账号");
+    } catch (err) {
+      showToast(err?.message || "添加 API Key 失败");
+    } finally {
+      state.accountsBusy = false;
+      renderAccountsModal();
+    }
+  };
+}
+if (el.acctLoginChatGptBtn) {
+  el.acctLoginChatGptBtn.onclick = async () => {
+    if (state.accountsBusy) return;
+    state.accountsBusy = "login";
+    renderAccountsModal();
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_accounts",
+        arguments: { action: "login_chatgpt", autoSwitch: true },
+      });
+      if (res?.structuredContent) {
+        applyServerSnapshot(res.structuredContent);
+      }
+      showToast(`已登录并切换账号${state.authStatus?.label ? `（${state.authStatus.label}）` : ""}`);
+    } catch (err) {
+      showToast(err?.message || "浏览器登录未完成");
+    } finally {
+      state.accountsBusy = false;
+      renderAccountsModal();
+    }
+  };
+}
+if (el.acctCancelLoginBtn) {
+  el.acctCancelLoginBtn.onclick = async () => {
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_accounts",
+        arguments: { action: "cancel_login" },
+      });
+      if (res?.structuredContent?.accountsData) {
+        state.accountsData = res.structuredContent.accountsData;
+      }
+    } catch {
+      // 忽略取消失败
+    } finally {
+      state.accountsBusy = false;
+      renderAccountsModal();
+    }
+  };
+}
+if (el.acctImportCcSwitchBtn) {
+  el.acctImportCcSwitchBtn.onclick = async () => {
+    if (state.accountsBusy) return;
+    state.accountsBusy = "import";
+    renderAccountsModal();
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_accounts",
+        arguments: { action: "import_cc_switch" },
+      });
+      if (res?.structuredContent?.accountsData) {
+        state.accountsData = res.structuredContent.accountsData;
+      }
+      const n = res?.structuredContent?.importedCount ?? 0;
+      showToast(n > 0 ? `已从 CC Switch 同步 ${n} 个账号` : "CC Switch 中暂无需要新增的账号");
+    } catch (err) {
+      showToast(err?.message || "同步 CC Switch 失败");
+    } finally {
+      state.accountsBusy = false;
+      renderAccountsModal();
+    }
+  };
+}
+if (el.acctList) {
+  el.acctList.onclick = async (e) => {
+    const switchBtn = e.target.closest("[data-acct-switch]");
+    if (switchBtn && !state.accountsBusy) {
+      const id = switchBtn.getAttribute("data-acct-switch");
+      if (!id) return;
+      state.accountsBusy = "switch";
+      renderAccountsModal();
+      try {
+        const res = await app.callServerTool({
+          name: "codex_app_accounts",
+          arguments: { action: "switch", id },
+        });
+        if (res?.structuredContent) {
+          applyServerSnapshot(res.structuredContent);
+        }
+        showToast(`已切换至 ${state.authStatus?.label || "新账号"}`);
+        closeAccountsModal();
+      } catch (err) {
+        showToast(err?.message || "切换账号失败");
+      } finally {
+        state.accountsBusy = false;
+        renderAccountsModal();
+      }
+      return;
+    }
+
+    const renameBtn = e.target.closest("[data-acct-rename]");
+    if (renameBtn && !state.accountsBusy) {
+      state.editingAccountId = renameBtn.getAttribute("data-acct-rename");
+      renderAccountsModal();
+      const input = el.acctList.querySelector("[data-acct-alias-input]");
+      if (input instanceof HTMLInputElement) {
+        input.focus();
+        input.select();
+      }
+      return;
+    }
+
+    const cancelAliasBtn = e.target.closest("[data-acct-alias-cancel]");
+    if (cancelAliasBtn) {
+      state.editingAccountId = null;
+      renderAccountsModal();
+      return;
+    }
+
+    const saveAliasBtn = e.target.closest("[data-acct-alias-save]");
+    if (saveAliasBtn) {
+      const id = saveAliasBtn.getAttribute("data-acct-alias-save");
+      const input = el.acctList.querySelector("[data-acct-alias-input]");
+      const alias = input instanceof HTMLInputElement ? input.value.trim() : "";
+      state.accountsBusy = "rename";
+      try {
+        const res = await app.callServerTool({
+          name: "codex_app_accounts",
+          arguments: { action: "rename", id, alias },
+        });
+        if (res?.structuredContent?.accountsData) {
+          state.accountsData = res.structuredContent.accountsData;
+        }
+        state.editingAccountId = null;
+        showToast("已更新账号备注");
+      } catch (err) {
+        showToast(err?.message || "更新备注失败");
+      } finally {
+        state.accountsBusy = false;
+        renderAccountsModal();
+      }
+      return;
+    }
+
+    const removeBtn = e.target.closest("[data-acct-remove]");
+    if (removeBtn && !state.accountsBusy) {
+      const id = removeBtn.getAttribute("data-acct-remove");
+      if (!removeBtn.dataset.armed) {
+        removeBtn.dataset.armed = "1";
+        removeBtn.textContent = "确认移除";
+        setTimeout(() => {
+          if (removeBtn.isConnected) {
+            delete removeBtn.dataset.armed;
+            removeBtn.textContent = "移除";
+          }
+        }, 3000);
+        return;
+      }
+      state.accountsBusy = "remove";
+      try {
+        const res = await app.callServerTool({
+          name: "codex_app_accounts",
+          arguments: { action: "remove", id },
+        });
+        if (res?.structuredContent?.accountsData) {
+          state.accountsData = res.structuredContent.accountsData;
+        }
+        showToast("已从本地账号库移除");
+      } catch (err) {
+        showToast(err?.message || "移除失败");
+      } finally {
+        state.accountsBusy = false;
+        renderAccountsModal();
+      }
+    }
+  };
+}
+
 if (el.settingsResetBtn) {
   el.settingsResetBtn.onclick = async () => {
     if (!state.connected || state.savingSettings) return;
@@ -2997,6 +3377,12 @@ el.timeline.onclick = async (e) => {
   if (emptyProj) {
     e.stopPropagation();
     openProjectPopover(emptyProj, false);
+    return;
+  }
+
+  const openAccountsBtn = e.target.closest("[data-open-accounts]");
+  if (openAccountsBtn) {
+    await openAccountsModal();
     return;
   }
 

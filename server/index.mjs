@@ -924,6 +924,173 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     },
   );
 
+  // 8.9 多账号管理：列出与一键切换已保存账号（仅返回脱敏展示信息）
+  server.registerTool(
+    "codex_list_accounts",
+    {
+      title: "List Codex Accounts",
+      description:
+        "List saved Codex accounts in the local plugin vault (masked email/alias/plan/quota only, never secrets).",
+      inputSchema: z.object({}),
+    },
+    async () => {
+      const data = await activeBridge.listManagedAccounts();
+      const lines = data.accounts.map(
+        (a) =>
+          `- ${a.isActive ? "[当前] " : ""}${a.label} | id=${a.id} | plan=${a.planType || "-"}${a.lastRateLimits?.primary ? ` | 5h=${a.lastRateLimits.primary.leftPercent}%` : ""}`,
+      );
+      return okResult(
+        lines.length > 0 ? `已保存 ${lines.length} 个 Codex 账号：\n${lines.join("\n")}` : "暂未保存任何 Codex 账号。",
+        data,
+      );
+    },
+  );
+
+  server.registerTool(
+    "codex_switch_account",
+    {
+      title: "Switch Codex Account",
+      description:
+        "Switch active Codex account by account id, email, or alias, reconnect codex-acp, and refresh available models/quota.",
+      inputSchema: z.object({
+        account: z.string().min(1).describe("Account id, email, or alias"),
+      }),
+    },
+    async ({ account }) => {
+      const ws = await resolveWorkspaceContext();
+      const res = await activeBridge.switchManagedAccount({ query: account, cwd: ws.defaultCwd });
+      const list = await activeBridge.listSessions({ includeRemote: true });
+      return okResult(
+        `已切换 Codex 账号至：${res.switched.label}（当前账号可用模型与会话已刷新）。`,
+        {
+          ...ws,
+          ...list,
+          ...res.reconnected,
+          accountsData: {
+            currentAccountKey: res.currentAccountKey,
+            hasCcSwitch: res.hasCcSwitch,
+            loginInFlight: res.loginInFlight,
+            accounts: res.accounts,
+          },
+        },
+      );
+    },
+  );
+
+  server.registerTool(
+    "codex_app_accounts",
+    {
+      title: "Manage Codex Accounts",
+      description: "Manage, login, import from CC Switch, rename, remove, and switch Codex accounts from the UI.",
+      inputSchema: z.object({
+        action: z.enum([
+          "list",
+          "switch",
+          "login_chatgpt",
+          "cancel_login",
+          "add_api_key",
+          "import_cc_switch",
+          "rename",
+          "remove",
+        ]),
+        id: z.string().optional(),
+        alias: z.string().optional(),
+        apiKey: z.string().optional(),
+        autoSwitch: z.boolean().optional(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ action, id, alias, apiKey, autoSwitch = true }) => {
+      const ws = await resolveWorkspaceContext();
+      if (action === "list") {
+        const accountsData = await activeBridge.listManagedAccounts();
+        return okResult("ok", { accountsData });
+      }
+      if (action === "cancel_login") {
+        const cancelRes = activeBridge.cancelManagedLogin();
+        const accountsData = await activeBridge.listManagedAccounts();
+        return okResult("ok", { ...cancelRes, accountsData });
+      }
+      if (action === "import_cc_switch") {
+        const res = await activeBridge.importCcSwitchAccounts();
+        return okResult("ok", {
+          importedCount: res.importedCount,
+          accountsData: {
+            currentAccountKey: res.currentAccountKey,
+            hasCcSwitch: res.hasCcSwitch,
+            loginInFlight: res.loginInFlight,
+            accounts: res.accounts,
+          },
+        });
+      }
+      if (action === "rename") {
+        const res = await activeBridge.renameManagedAccount({ id, alias });
+        return okResult("ok", {
+          accountsData: {
+            currentAccountKey: res.currentAccountKey,
+            hasCcSwitch: res.hasCcSwitch,
+            loginInFlight: res.loginInFlight,
+            accounts: res.accounts,
+          },
+        });
+      }
+      if (action === "remove") {
+        const res = await activeBridge.removeManagedAccount({ id });
+        return okResult("ok", {
+          accountsData: {
+            currentAccountKey: res.currentAccountKey,
+            hasCcSwitch: res.hasCcSwitch,
+            loginInFlight: res.loginInFlight,
+            accounts: res.accounts,
+          },
+        });
+      }
+
+      let actionResult;
+      if (action === "switch") {
+        actionResult = await activeBridge.switchManagedAccount({ id, cwd: ws.defaultCwd });
+      } else if (action === "login_chatgpt") {
+        actionResult = await activeBridge.loginManagedAccount({
+          mode: "chatgpt",
+          alias,
+          autoSwitch,
+          cwd: ws.defaultCwd,
+        });
+      } else if (action === "add_api_key") {
+        actionResult = await activeBridge.loginManagedAccount({
+          mode: "api_key",
+          apiKey,
+          alias,
+          autoSwitch,
+          cwd: ws.defaultCwd,
+        });
+      }
+
+      const list = await activeBridge.listSessions({ includeRemote: true });
+      const targetId = list.activeSessionId;
+      const session = targetId
+        ? await activeBridge.getSessionSnapshot(targetId, {
+            maxTimelineItems: 160,
+            hydrate: Boolean(targetId),
+          })
+        : null;
+      const runtimeMeta = activeBridge.getRuntimeMeta();
+      return okResult("ok", {
+        ...ws,
+        ...list,
+        ...runtimeMeta,
+        defaultConfigOptions: actionResult?.reconnected?.configOptions || activeBridge.cachedConfigOptions,
+        session,
+        accountsData: {
+          currentAccountKey: actionResult.currentAccountKey,
+          hasCcSwitch: actionResult.hasCcSwitch,
+          loginInFlight: actionResult.loginInFlight,
+          accounts: actionResult.accounts,
+        },
+      });
+    },
+  );
+
   return { server, bridge: activeBridge };
 }
 

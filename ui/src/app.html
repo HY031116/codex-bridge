@@ -254,6 +254,20 @@
         flex: 1;
         font-size: 11.5px;
         color: var(--fg-2);
+        padding: 4px 6px;
+        margin: -2px 0 -2px -4px;
+        border-radius: 7px;
+        border: 1px solid transparent;
+        background: transparent;
+        cursor: pointer;
+        text-align: left;
+        font-family: inherit;
+        transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+      }
+      .account-pill:hover {
+        background: var(--bg-hover);
+        color: var(--fg-1);
+        border-color: var(--border-2);
       }
       .account-dot {
         width: 7px;
@@ -1962,6 +1976,97 @@
         align-items: center;
         gap: 6px;
       }
+
+      /* 多账号管理弹窗 */
+      .acct-list {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+      .acct-card {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 9px 11px;
+        border-radius: 10px;
+        background: var(--bg-main);
+        border: 1px solid var(--border-1);
+      }
+      .acct-card.active {
+        border-color: rgba(52, 211, 153, 0.45);
+        background: rgba(52, 211, 153, 0.06);
+      }
+      .acct-info {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .acct-name-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex-wrap: wrap;
+      }
+      .acct-name {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--fg-1);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .acct-tag {
+        font-size: 10px;
+        padding: 0 6px;
+        line-height: 16px;
+        border-radius: 999px;
+        border: 1px solid var(--border-1);
+        background: var(--bg-surface);
+        color: var(--fg-2);
+        text-transform: uppercase;
+        flex-shrink: 0;
+      }
+      .acct-tag.active {
+        background: var(--ok-soft);
+        border-color: rgba(52, 211, 153, 0.35);
+        color: var(--ok);
+      }
+      .acct-meta {
+        font-size: 11px;
+        color: var(--fg-3);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .acct-actions {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+      }
+      .acct-apikey-form {
+        display: none;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 11px;
+        border-radius: 10px;
+        background: var(--bg-main);
+        border: 1px solid var(--border-1);
+      }
+      .acct-apikey-form.open {
+        display: flex;
+      }
+      .acct-toolbar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 7px;
+      }
     </style>
   </head>
   <body>
@@ -2024,10 +2129,13 @@
         </div>
 
         <div id="sideFooter" class="side-footer">
-          <div id="accountStatusPill" class="account-pill" title="Codex 账号状态">
+          <button id="accountStatusPill" class="account-pill" type="button" title="点击管理与切换 Codex 账号">
             <span id="accountStatusDot" class="account-dot off"></span>
             <span id="accountStatusLabel" class="account-label">未连接</span>
-          </div>
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;opacity:0.65">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
           <div class="side-footer-actions">
             <button id="reconnectBtn" class="icon-btn" type="button" title="重连 Codex 并刷新账号与模型列表">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -2326,6 +2434,62 @@
               <button id="settingsCancelBtn" type="button" class="btn">取消</button>
               <button id="settingsSaveBtn" type="button" class="btn primary">保存设置</button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 多账号管理与切换弹窗 -->
+      <div id="accountsModal" class="modal-backdrop">
+        <div class="settings-modal" role="dialog" aria-modal="true" aria-label="Codex 账号管理与切换">
+          <div class="settings-head">
+            <div>
+              <div class="settings-head-title">Codex 账号管理与切换</div>
+              <div class="settings-head-sub">凭据仅保存在插件本地数据目录，切换时自动刷新可用模型与额度</div>
+            </div>
+            <button id="accountsCloseBtn" type="button" class="icon-btn" title="关闭">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+
+          <div class="settings-body">
+            <div class="settings-section">
+              <div class="acct-toolbar">
+                <button id="acctLoginChatGptBtn" type="button" class="btn primary">+ 登录 ChatGPT 账号</button>
+                <button id="acctCancelLoginBtn" type="button" class="btn danger" style="display:none">取消登录</button>
+                <button id="acctToggleApiKeyBtn" type="button" class="btn">+ 添加 API Key</button>
+                <button id="acctImportCcSwitchBtn" type="button" class="btn" style="display:none">从 CC Switch 同步</button>
+              </div>
+              <div id="acctLoginHint" class="hint" style="display:none">正在打开浏览器进行 OpenAI 官方 OAuth 登录，完成后将自动保存并切换…</div>
+              <div id="acctApiKeyForm" class="acct-apikey-form">
+                <div class="field-group">
+                  <label for="acctApiKeyInput">OpenAI API Key</label>
+                  <input id="acctApiKeyInput" class="field" type="password" placeholder="sk-..." />
+                </div>
+                <div class="field-group">
+                  <label for="acctApiKeyAliasInput">备注名称（可选）</label>
+                  <input id="acctApiKeyAliasInput" class="field" type="text" placeholder="例如：公司 Key / 备用号" />
+                </div>
+                <div style="display:flex;justify-content:flex-end;gap:6px">
+                  <button id="acctApiKeyCancelBtn" type="button" class="btn">取消</button>
+                  <button id="acctApiKeySaveBtn" type="button" class="btn primary">验证并添加</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="settings-sec-title">已保存账号列表</div>
+              <div id="acctList" class="acct-list">
+                <div class="hint">正在读取已保存账号…</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-foot">
+            <span class="hint">切换账号后将自动切换侧边栏会话列表</span>
+            <button id="accountsDoneBtn" type="button" class="btn">关闭</button>
           </div>
         </div>
       </div>

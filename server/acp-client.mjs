@@ -13,6 +13,7 @@ import {
   client as createAcpClient,
   ndJsonStream,
 } from "@agentclientprotocol/sdk";
+import { AccountManager } from "./account-manager.mjs";
 
 /**
  * 规范化工作区路径（Windows 下统一大写盘符并去除末尾斜杠），避免同目录重复分组。
@@ -1032,6 +1033,16 @@ export class CodexAcpBridge {
     this._eventWriteTails = new Map();
     this._rolloutMetaCache = null;
     this._rolloutMetaScannedAt = 0;
+    this.accountManager = new AccountManager({
+      dataDir: this.dataDir,
+      getCodexHome: () => this.codexHome || (this.createStream ? null : resolveCodexHomeDir()),
+      getCodexBinaryPath: () =>
+        this.codexBinaryPath || resolveCodexBinaryPath(this.pluginSettings?.codexBinaryOverride),
+      ccSwitchDir:
+        options.ccSwitchDir !== undefined
+          ? options.ccSwitchDir
+          : (this.createStream ? path.join(os.tmpdir(), "__nonexistent_cc_switch__") : null),
+    });
   }
 
   /**
@@ -1519,6 +1530,9 @@ export class CodexAcpBridge {
       if (normalized) {
         this.rateLimits = normalized;
         this.rateLimitsFetchedAt = Date.now();
+        void this.accountManager
+          .syncCurrent({ authStatus: this.authStatus, rateLimits: this.rateLimits })
+          .catch(() => {});
       }
       return this.rateLimits ? structuredClone(this.rateLimits) : null;
     })().finally(() => {
@@ -1550,6 +1564,9 @@ export class CodexAcpBridge {
       const conn = await this.ensureConnected();
       const raw = await conn.agent.request("authentication/status", {});
       const normalized = this._applyAuthStatus(raw);
+      if (normalized) {
+        void this.accountManager.syncCurrent({ authStatus: normalized }).catch(() => {});
+      }
       return normalized ? structuredClone(normalized) : null;
     } catch {
       return this.authStatus ? structuredClone(this.authStatus) : null;
@@ -1599,6 +1616,9 @@ export class CodexAcpBridge {
         await this.getRateLimits({ forceRefresh: true });
       }
       this._reconcileActiveSessionForCurrentAccount();
+      await this.accountManager
+        .syncCurrent({ authStatus: this.authStatus, rateLimits: this.rateLimits })
+        .catch(() => {});
       return {
         connected: Boolean(this.connection && !this.connection.signal.aborted),
         ...this.getRuntimeMeta(),
@@ -3187,9 +3207,120 @@ export class CodexAcpBridge {
   }
 
   /**
+   * 列出本机插件账号库中的已保存账号（仅脱敏元数据，绝不返回明文凭据）。
+   */
+  async listManagedAccounts() {
+    await this.loadPersistedIndex();
+    return this.accountManager.listAccounts({
+      authStatus: this.authStatus,
+      rateLimits: this.rateLimits,
+    });
+  }
+
+  /**
+   * 一键切换到指定的已保存账号（支持传入账号 id、邮箱或自定义备注名），并重启 codex-acp 刷新模型与额度。
+   */
+  async switchManagedAccount({ id, query, cwd } = {}) {
+    await this.loadPersistedIndex();
+    if (this.hasRunningTurn()) {
+      throw new Error("当前有正在运行的 Codex 回合，请先等待完成或停止后再切换账号");
+    }
+    const listRes = await this.listManagedAccounts();
+    const targetQuery = String(id || query || "").trim().toLowerCase();
+    const target = listRes.accounts.find(
+      (a) =>
+        a.id.toLowerCase() === targetQuery ||
+        a.accountId.toLowerCase() === targetQuery ||
+        (a.email && a.email.toLowerCase() === targetQuery) ||
+        (a.alias && a.alias.toLowerCase() === targetQuery),
+    );
+    if (!target) {
+      throw new Error(`未找到匹配的已保存账号：${id || query || "(空)"}`);
+    }
+
+    const switched = await this.accountManager.switchToAccount(target.id);
+    const reconnected = await this.reconnect({
+      cwd: cwd || this.defaultCwd,
+      refreshOptions: true,
+    });
+    const refreshedAccounts = await this.listManagedAccounts();
+    return {
+      switched,
+      reconnected,
+      ...refreshedAccounts,
+    };
+  }
+
+  /**
+   * 在插件内通过官方 ChatGPT 浏览器登录或 API Key 新增账号并可选自动切换。
+   */
+  async loginManagedAccount({ mode = "chatgpt", apiKey = "", alias = "", autoSwitch = true, cwd } = {}) {
+    await this.loadPersistedIndex();
+    if (mode === "api_key") {
+      const added = await this.accountManager.addAccountWithApiKey({ apiKey, alias });
+      if (autoSwitch && !this.hasRunningTurn()) {
+        const sw = await this.switchManagedAccount({ id: added.id, cwd });
+        return { added, autoSwitched: true, ...sw };
+      }
+      return { added, autoSwitched: false, ...(await this.listManagedAccounts()) };
+    }
+
+    const added = await this.accountManager.addAccountWithChatGptLogin({ alias });
+    if (autoSwitch && !this.hasRunningTurn()) {
+      const sw = await this.switchManagedAccount({ id: added.id, cwd });
+      return { added, autoSwitched: true, ...sw };
+    }
+    return { added, autoSwitched: false, ...(await this.listManagedAccounts()) };
+  }
+
+  /**
+   * 取消正在等待的浏览器 OAuth 登录流程。
+   */
+  cancelManagedLogin() {
+    return this.accountManager.cancelActiveLogin();
+  }
+
+  /**
+   * 从本机 CC Switch 同步导入已登录的 Codex OAuth 账号。
+   */
+  async importCcSwitchAccounts() {
+    await this.loadPersistedIndex();
+    const res = await this.accountManager.importFromCcSwitch();
+    return {
+      ...res,
+      ...(await this.listManagedAccounts()),
+    };
+  }
+
+  /**
+   * 重命名已保存账号的自定义备注。
+   */
+  async renameManagedAccount({ id, alias }) {
+    await this.loadPersistedIndex();
+    const renamed = await this.accountManager.renameAccount({ id, alias });
+    return {
+      renamed,
+      ...(await this.listManagedAccounts()),
+    };
+  }
+
+  /**
+   * 从插件账号库中移除指定账号快照。
+   */
+  async removeManagedAccount({ id }) {
+    await this.loadPersistedIndex();
+    const removed = await this.accountManager.removeAccount({ id });
+    return {
+      ...removed,
+      ...(await this.listManagedAccounts()),
+    };
+  }
+
+  /**
    * 关闭 ACP 连接并释放子进程。
    */
   async close() {
+    this.accountManager?.cancelActiveLogin();
     for (const [, waiter] of this.permissionWaiters.entries()) {
       waiter.resolve({ outcome: { outcome: "cancelled" } });
     }
