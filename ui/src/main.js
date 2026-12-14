@@ -88,6 +88,7 @@ const el = {
   acctCancelLoginBtn: document.getElementById("acctCancelLoginBtn"),
   acctToggleApiKeyBtn: document.getElementById("acctToggleApiKeyBtn"),
   acctImportCcSwitchBtn: document.getElementById("acctImportCcSwitchBtn"),
+  acctRefreshAllQuotaBtn: document.getElementById("acctRefreshAllQuotaBtn"),
   acctLoginHint: document.getElementById("acctLoginHint"),
   acctBusyBanner: document.getElementById("acctBusyBanner"),
   acctBusyText: document.getElementById("acctBusyText"),
@@ -225,6 +226,8 @@ const state = {
     accounts: [],
   },
   accountsBusy: false,
+  acctQuotaRefreshingAll: false,
+  acctQuotaRefreshingIds: new Set(),
   accountsStatusMsg: "",
   accountsErrorMsg: "",
   acctLoginPollTimer: null,
@@ -2032,6 +2035,50 @@ function formatResetFull(resetsAtMs) {
   });
 }
 
+function formatCountdownZh(diffMs) {
+  const mins = Math.max(1, Math.round(diffMs / 60000));
+  if (mins < 60) return `${mins}分钟后`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) {
+    return remMins > 0 ? `${hours}小时${remMins}分后` : `${hours}小时后`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}天${remHours}小时后` : `${days}天后`;
+}
+
+function formatAccountQuotaReset(resetsAtMs, nowMs = Date.now()) {
+  if (!resetsAtMs || !Number.isFinite(resetsAtMs)) {
+    return { text: "", title: "" };
+  }
+  const d = new Date(resetsAtMs);
+  const now = new Date(nowMs);
+  const sameDay = d.toDateString() === now.toDateString();
+  const timeText = d.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const dateTimeText = sameDay
+    ? `今天 ${timeText}`
+    : `${d.getMonth() + 1}/${d.getDate()} ${timeText}`;
+  const diffMs = resetsAtMs - nowMs;
+  if (diffMs <= 0) {
+    return {
+      text: `应已重置(${dateTimeText})`,
+      title: `原定 ${formatResetFull(resetsAtMs)} 重置，建议点击刷新确认最新额度`,
+      passed: true,
+    };
+  }
+  const countdown = formatCountdownZh(diffMs);
+  return {
+    text: `${dateTimeText} 重置`,
+    title: `将于 ${formatResetFull(resetsAtMs)} 重置（约 ${countdown}）`,
+    passed: false,
+  };
+}
+
 function quotaLevelClass(leftPercent, exhausted = false) {
   if (exhausted || leftPercent <= 10) return "err";
   if (leftPercent <= 30) return "warn";
@@ -2435,6 +2482,18 @@ function renderAccountsModal() {
   if (el.acctToggleApiKeyBtn) {
     el.acctToggleApiKeyBtn.disabled = busy || loginInFlight;
   }
+  if (el.acctRefreshAllQuotaBtn) {
+    const anyRefreshing =
+      state.acctQuotaRefreshingAll || state.acctQuotaRefreshingIds.size > 0;
+    const hasProbeable = list.some((a) => a.authMode !== "api_key");
+    el.acctRefreshAllQuotaBtn.disabled =
+      !state.connected || busy || loginInFlight || anyRefreshing || !hasProbeable;
+    el.acctRefreshAllQuotaBtn.classList.toggle("acct-spin", state.acctQuotaRefreshingAll);
+    const labelSpan = el.acctRefreshAllQuotaBtn.querySelector("span");
+    if (labelSpan) {
+      labelSpan.textContent = state.acctQuotaRefreshingAll ? "刷新中…" : "刷新全部额度";
+    }
+  }
 
   if (!el.acctList) return;
   if (list.length === 0) {
@@ -2449,6 +2508,7 @@ function renderAccountsModal() {
     "cc-switch": "CC Switch",
   };
 
+  const nowMs = Date.now();
   el.acctList.innerHTML = list
     .map((acct) => {
       const planBadge = acct.planType
@@ -2461,25 +2521,40 @@ function renderAccountsModal() {
         ? `<span>来源: ${escapeHtml(sourceLabels[acct.source])}</span>`
         : "";
       const rl = acct.lastRateLimits;
-      const nowMs = Date.now();
-      const quotaParts = [];
-      if (rl?.primary) {
-        const resetPassed =
-          rl.primary.leftPercent < 100 &&
-          Number.isFinite(rl.primary.resetsAtMs) &&
-          rl.primary.resetsAtMs <= nowMs;
-        quotaParts.push(
-          `${rl.primary.windowLabel} ${rl.primary.leftPercent}%${resetPassed ? " (应已重置)" : ""}`,
-        );
-      }
-      if (rl?.secondary) quotaParts.push(`${rl.secondary.windowLabel} ${rl.secondary.leftPercent}%`);
-      const updatedHint = rl?.updatedAt
-        ? ` · ${new Date(rl.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}记录`
-        : "";
-      const quotaText =
-        quotaParts.length > 0
-          ? `<span>额度: ${escapeHtml(quotaParts.join(" · ") + updatedHint)}</span>`
+      const isRefreshingThis =
+        state.acctQuotaRefreshingAll || state.acctQuotaRefreshingIds.has(acct.id);
+      const windows = [rl?.primary, rl?.secondary].filter(Boolean);
+      const quotaPills = windows.map((w) => {
+        const cls = quotaLevelClass(w.leftPercent, rl?.ordinaryUsageAllowed === false);
+        const resetInfo = formatAccountQuotaReset(w.resetsAtMs, nowMs);
+        const resetHtml = resetInfo.text
+          ? `<span class="acct-quota-reset">· ${escapeHtml(resetInfo.text)}</span>`
           : "";
+        const tip = `${w.windowLabel} 窗口：剩余 ${w.leftPercent}%（已用 ${w.usedPercent ?? 100 - w.leftPercent}%）${resetInfo.title ? ` · ${resetInfo.title}` : ""}`;
+        return `<span class="acct-quota-pill ${cls}" title="${escapeHtml(tip)}"><span>${escapeHtml(w.windowLabel)}</span><strong>${w.leftPercent}%</strong>${resetHtml}</span>`;
+      });
+      if (rl?.credits?.unlimited) {
+        quotaPills.push(`<span class="acct-quota-pill"><strong>无限额度</strong></span>`);
+      } else if (rl?.credits?.hasCredits && Number(rl.credits.balance) > 0) {
+        quotaPills.push(`<span class="acct-quota-pill">余额 <strong>$${escapeHtml(rl.credits.balance)}</strong></span>`);
+      }
+      const updatedHint = rl?.updatedAt
+        ? `<span class="acct-quota-updated">更新于 ${escapeHtml(
+            new Date(rl.updatedAt).toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: false,
+            }),
+          )}</span>`
+        : "";
+      const quotaBlock =
+        quotaPills.length > 0
+          ? `<div class="acct-quota-row">${quotaPills.join("")}${updatedHint}</div>`
+          : acct.authMode === "api_key"
+            ? `<div class="acct-quota-row"><span class="acct-quota-updated">API Key 账号（按量计费）</span></div>`
+            : `<div class="acct-quota-row"><span class="acct-quota-updated">${
+                isRefreshingThis ? "正在读取最新额度与刷新时间…" : "暂无额度记录，点击右侧「查额度」获取"
+              }</span></div>`;
 
       if (state.editingAccountId === acct.id) {
         return `
@@ -2505,11 +2580,16 @@ function renderAccountsModal() {
             </div>
             <div class="acct-meta">
               ${acct.email ? `<span>${escapeHtml(acct.email)}</span>` : ""}
-              ${quotaText}
               ${srcTag}
             </div>
+            ${quotaBlock}
           </div>
           <div class="acct-actions">
+            ${
+              acct.authMode === "api_key"
+                ? ""
+                : `<button type="button" class="btn" data-acct-refresh-quota="${escapeHtml(acct.id)}" ${busy || isRefreshingThis ? "disabled" : ""} style="height:26px" title="查询该账号最新剩余额度与刷新时间">${isRefreshingThis ? "查询中…" : "查额度"}</button>`
+            }
             ${
               acct.isActive
                 ? ""
@@ -2526,6 +2606,71 @@ function renderAccountsModal() {
       `;
     })
     .join("");
+}
+
+async function refreshAccountsQuota(targetId = null, { silent = false } = {}) {
+  if (!state.connected) return;
+  if (targetId) {
+    if (state.acctQuotaRefreshingAll || state.acctQuotaRefreshingIds.has(targetId)) return;
+    state.acctQuotaRefreshingIds.add(targetId);
+  } else {
+    if (state.acctQuotaRefreshingAll) return;
+    state.acctQuotaRefreshingAll = true;
+  }
+  if (!silent) {
+    state.accountsErrorMsg = "";
+    state.accountsStatusMsg = targetId
+      ? "正在查询该账号最新额度与刷新时间…"
+      : "正在刷新所有账号额度与刷新时间…";
+  }
+  renderAccountsModal();
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_accounts",
+      arguments: {
+        action: "refresh_rate_limits",
+        ...(targetId ? { id: targetId } : {}),
+      },
+    });
+    const sc = res?.structuredContent;
+    if (sc?.accountsData) {
+      state.accountsData = sc.accountsData;
+    }
+    if (sc && sc.rateLimits !== undefined) {
+      state.rateLimits = sc.rateLimits;
+    }
+    renderQuotaDisplay();
+    renderAccountFooter();
+    if (!silent) {
+      const okN = sc?.refreshedCount ?? 0;
+      const failN = sc?.failedCount ?? 0;
+      if (okN > 0 && failN === 0) {
+        showToast(targetId ? "已更新该账号额度信息" : `已刷新 ${okN} 个账号额度`);
+      } else if (okN > 0 && failN > 0) {
+        showToast(`已刷新 ${okN} 个账号额度（${failN} 个未能读取）`);
+      } else if (failN > 0) {
+        state.accountsErrorMsg = "未能获取到额度数据，请确认账号登录状态或稍后重试";
+        showToast(state.accountsErrorMsg);
+      } else {
+        showToast("当前无可查询订阅额度的账号");
+      }
+    }
+  } catch (err) {
+    if (!silent) {
+      state.accountsErrorMsg = err?.message || "刷新账号额度失败";
+      showToast(state.accountsErrorMsg);
+    }
+  } finally {
+    if (targetId) {
+      state.acctQuotaRefreshingIds.delete(targetId);
+    } else {
+      state.acctQuotaRefreshingAll = false;
+    }
+    if (!silent) {
+      state.accountsStatusMsg = "";
+    }
+    renderAccountsModal();
+  }
 }
 
 async function openAccountsModal() {
@@ -2554,6 +2699,16 @@ async function openAccountsModal() {
       }
       renderAccountsModal();
       renderAccountFooter();
+      // 打开弹窗时若当前活跃 ChatGPT 账号尚无额度缓存或已超过 45 秒，顺便静默更新当前账号
+      const activeAcct = (state.accountsData.accounts || []).find((a) => a.isActive);
+      const stale =
+        activeAcct &&
+        activeAcct.authMode !== "api_key" &&
+        (!activeAcct.lastRateLimits?.updatedAt ||
+          Date.now() - activeAcct.lastRateLimits.updatedAt > 45_000);
+      if (stale) {
+        void refreshAccountsQuota(activeAcct.id, { silent: true });
+      }
     }
   } catch (err) {
     if (isToolNotFoundError(err)) {
@@ -3583,6 +3738,12 @@ if (el.acctImportCcSwitchBtn) {
     }
   };
 }
+if (el.acctRefreshAllQuotaBtn) {
+  el.acctRefreshAllQuotaBtn.onclick = () => {
+    if (state.accountsBusy) return;
+    void refreshAccountsQuota(null, { silent: false });
+  };
+}
 if (el.acctList) {
   el.acctList.onkeydown = (e) => {
     if (isImeComposing(e)) return;
@@ -3599,6 +3760,13 @@ if (el.acctList) {
     }
   };
   el.acctList.onclick = async (e) => {
+    const quotaBtn = e.target.closest("[data-acct-refresh-quota]");
+    if (quotaBtn && !state.accountsBusy) {
+      const id = quotaBtn.getAttribute("data-acct-refresh-quota");
+      if (id) void refreshAccountsQuota(id, { silent: false });
+      return;
+    }
+
     const switchBtn = e.target.closest("[data-acct-switch]");
     if (switchBtn && !state.accountsBusy) {
       const id = switchBtn.getAttribute("data-acct-switch");

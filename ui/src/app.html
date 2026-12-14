@@ -2142,6 +2142,57 @@
         border-color: rgba(248, 113, 113, 0.35);
         color: var(--err);
       }
+      .acct-sec-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .acct-quota-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin-top: 2px;
+      }
+      .acct-quota-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 6px;
+        border-radius: 6px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-1);
+        font-size: 11px;
+        color: var(--fg-2);
+        line-height: 16px;
+      }
+      .acct-quota-pill strong {
+        color: var(--ok);
+        font-weight: 600;
+      }
+      .acct-quota-pill.warn strong {
+        color: var(--warn);
+      }
+      .acct-quota-pill.err strong {
+        color: var(--err);
+      }
+      .acct-quota-reset {
+        color: var(--fg-3);
+        font-size: 10.5px;
+      }
+      .acct-quota-updated {
+        font-size: 10.5px;
+        color: var(--fg-3);
+      }
+      @keyframes acctSpin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      .acct-spin svg {
+        animation: acctSpin 0.85s linear infinite;
+      }
       .side-more-btn {
         width: 100%;
         border: none;
@@ -2597,7 +2648,13 @@
             </div>
 
             <div class="settings-section">
-              <div class="settings-sec-title">已保存账号列表</div>
+              <div class="acct-sec-head">
+                <div class="settings-sec-title" style="margin:0">已保存账号列表</div>
+                <button id="acctRefreshAllQuotaBtn" type="button" class="btn" style="height:26px" title="刷新所有已保存 ChatGPT 账号的剩余额度与重置时间">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+                  <span>刷新全部额度</span>
+                </button>
+              </div>
               <div id="acctList" class="acct-list">
                 <div class="hint">正在读取已保存账号…</div>
               </div>

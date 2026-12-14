@@ -285,6 +285,13 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
       });
       assert.equal(Array.isArray(appAccts.structuredContent.accountsData.accounts), true);
 
+      const appAcctsRefresh = await client.callTool({
+        name: "codex_app_accounts",
+        arguments: { action: "refresh_rate_limits" },
+      });
+      assert.equal(typeof appAcctsRefresh.structuredContent.refreshedCount, "number");
+      assert.equal(Array.isArray(appAcctsRefresh.structuredContent.accountsData.accounts), true);
+
       // 显式模式与调用者身份无关，未指定模式沿用默认值。
       const modelStart = await client.callTool({
         name: "codex_start_session",

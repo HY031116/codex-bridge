@@ -1085,6 +1085,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           "cancel_login",
           "add_api_key",
           "import_cc_switch",
+          "refresh_rate_limits",
           "rename",
           "remove",
         ]),
@@ -1135,6 +1136,25 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         const res = await activeBridge.importCcSwitchAccounts();
         return okResult("ok", {
           importedCount: res.importedCount,
+          accountsData: {
+            currentAccountKey: res.currentAccountKey,
+            hasCcSwitch: res.hasCcSwitch,
+            loginInFlight: res.loginInFlight,
+            loginStatus: res.loginStatus,
+            loginError: res.loginError,
+            loginLastAccount: res.loginLastAccount,
+            accounts: res.accounts,
+          },
+        });
+      }
+      if (action === "refresh_rate_limits") {
+        const res = await activeBridge.refreshManagedAccountRateLimits({ id });
+        return okResult("ok", {
+          refreshedCount: res.refreshedCount,
+          skippedCount: res.skippedCount,
+          failedCount: res.failedCount,
+          rateLimits: res.rateLimits,
+          rateLimitsLoading: res.rateLimitsLoading,
           accountsData: {
             currentAccountKey: res.currentAccountKey,
             hasCcSwitch: res.hasCcSwitch,

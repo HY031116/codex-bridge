@@ -1557,7 +1557,11 @@ export class CodexAcpBridge {
       let raw = null;
       try {
         if (this.readRateLimitsFn) {
-          raw = await this.readRateLimitsFn();
+          raw = await this.readRateLimitsFn({
+            codexHome: this.codexHome,
+            isActive: true,
+            accountId: this.authStatus?.accountId || null,
+          });
         } else if (this.createStream) {
           const conn = await this.ensureConnected();
           raw = await conn.agent.request("account/rateLimits/read", {}).catch(() => null);
@@ -1577,9 +1581,14 @@ export class CodexAcpBridge {
       if (normalized) {
         this.rateLimits = normalized;
         this.rateLimitsFetchedAt = Date.now();
-        void this.accountManager
-          .syncCurrent({ authStatus: this.authStatus, rateLimits: this.rateLimits })
-          .catch(() => {});
+        try {
+          await this.accountManager.syncCurrent({
+            authStatus: this.authStatus,
+            rateLimits: this.rateLimits,
+          });
+        } catch {
+          // 忽略持久化错误，不影响返回值
+        }
       }
       return this.rateLimits ? structuredClone(this.rateLimits) : null;
     })().finally(() => {
@@ -3599,6 +3608,104 @@ export class CodexAcpBridge {
     return {
       renamed,
       ...(await this.listManagedAccounts()),
+    };
+  }
+
+  /**
+   * 刷新指定或全部已保存账号的额度信息：当前账号直连查询，非当前 ChatGPT 账号在临时隔离目录只读探测。
+   */
+  async refreshManagedAccountRateLimits({ id } = {}) {
+    await this.loadPersistedIndex();
+    const initialList = await this.listManagedAccounts();
+    const targetQuery = typeof id === "string" ? id.trim() : "";
+    const targets = targetQuery
+      ? initialList.accounts.filter((a) => a.id === targetQuery)
+      : initialList.accounts;
+
+    if (targetQuery && targets.length === 0) {
+      throw new Error(`未找到已保存的账号：${targetQuery}`);
+    }
+
+    const exePath =
+      this.codexBinaryPath || resolveCodexBinaryPath(this.pluginSettings?.codexBinaryOverride);
+    if (exePath) {
+      this.codexBinaryPath = exePath;
+    }
+
+    let refreshedCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
+
+    const probeSingle = async (acct) => {
+      if (acct.isActive) {
+        const rl = await this.getRateLimits({ forceRefresh: true }).catch(() => null);
+        if (rl) {
+          refreshedCount += 1;
+        } else {
+          failedCount += 1;
+        }
+        return;
+      }
+      if (acct.authMode === "api_key") {
+        skippedCount += 1;
+        return;
+      }
+      try {
+        let raw = null;
+        let refreshedAuthSnapshot = null;
+        if (this.readRateLimitsFn) {
+          raw = await this.readRateLimitsFn({
+            id: acct.id,
+            accountId: acct.accountId,
+            email: acct.email,
+            authMode: acct.authMode,
+            isActive: false,
+          });
+        } else if (exePath) {
+          const isolated = await this.accountManager.withIsolatedAccountHome(
+            acct.id,
+            (tmpHome) => readCodexRateLimitsViaBinary(exePath, 4500, tmpHome),
+          );
+          raw = isolated.result;
+          refreshedAuthSnapshot = isolated.refreshedAuthSnapshot;
+        }
+        const normalized = normalizeRateLimits(raw);
+        if (normalized) {
+          await this.accountManager.updateAccountRateLimits(acct.id, normalized, {
+            authSnapshot: refreshedAuthSnapshot,
+          });
+          refreshedCount += 1;
+        } else {
+          failedCount += 1;
+        }
+      } catch {
+        failedCount += 1;
+      }
+    };
+
+    // 先刷新当前账号，再以并发度 2 探测其他账号，兼顾速度与本机进程开销
+    const activeTargets = targets.filter((a) => a.isActive);
+    const otherTargets = targets.filter((a) => !a.isActive);
+    for (const acct of activeTargets) {
+      await probeSingle(acct);
+    }
+    const queue = [...otherTargets];
+    const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const next = queue.shift();
+        if (next) await probeSingle(next);
+      }
+    });
+    await Promise.all(workers);
+
+    const updatedList = await this.listManagedAccounts();
+    return {
+      refreshedCount,
+      skippedCount,
+      failedCount,
+      rateLimits: this.rateLimits ? structuredClone(this.rateLimits) : null,
+      rateLimitsLoading: Boolean(this.rateLimitsLoading),
+      ...updatedList,
     };
   }
 

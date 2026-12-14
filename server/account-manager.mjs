@@ -234,6 +234,7 @@ export class AccountManager {
             planType: rateLimits.planType ?? planType,
             primary: rateLimits.primary ? structuredClone(rateLimits.primary) : null,
             secondary: rateLimits.secondary ? structuredClone(rateLimits.secondary) : null,
+            credits: rateLimits.credits ? structuredClone(rateLimits.credits) : null,
             ordinaryUsageAllowed: rateLimits.ordinaryUsageAllowed !== false,
             updatedAt: now,
           }
@@ -671,5 +672,76 @@ export class AccountManager {
       await this.save();
     }
     return { removed: existed, id };
+  }
+
+  /**
+   * 获取指定已保存账号的内部记录（仅供隔离只读额度探测使用）。
+   */
+  async getAccountRecord(id) {
+    await this.load();
+    return this.accounts.get(id) || null;
+  }
+
+  /**
+   * 在临时隔离 CODEX_HOME 中执行只读操作（如查询备用账号额度），绝不改写当前激活的 ~/.codex/auth.json。
+   */
+  async withIsolatedAccountHome(id, fn) {
+    await this.load();
+    const record = this.accounts.get(id);
+    if (!record?.authSnapshot) {
+      throw new Error(`未找到已保存账号的凭据快照: ${id}`);
+    }
+    const tmpHome = await fsp.mkdtemp(path.join(os.tmpdir(), "codex-bridge-quota-"));
+    try {
+      await this._prepareIsolatedLoginHome(tmpHome);
+      const authPath = path.join(tmpHome, "auth.json");
+      await writeJsonSecure(authPath, record.authSnapshot);
+      const result = await fn(tmpHome, record);
+
+      let refreshedAuthSnapshot = null;
+      try {
+        const nextRaw = await fsp.readFile(authPath, "utf-8");
+        const nextObj = JSON.parse(nextRaw);
+        const nextMeta = extractAccountMetaFromAuthSnapshot(nextObj);
+        if (
+          nextMeta?.id === record.id &&
+          JSON.stringify(nextObj) !== JSON.stringify(record.authSnapshot)
+        ) {
+          refreshedAuthSnapshot = nextObj;
+        }
+      } catch {
+        // 忽略隔离目录中的临时凭据回读错误
+      }
+      return { result, refreshedAuthSnapshot };
+    } finally {
+      await fsp.rm(tmpHome, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  /**
+   * 更新指定账号的额度快照（可选同时回写刷新后的 OAuth 凭据快照）。
+   */
+  async updateAccountRateLimits(id, rateLimits, { authSnapshot = null } = {}) {
+    await this.load();
+    const item = this.accounts.get(id);
+    if (!item || !rateLimits) return null;
+
+    const now = Date.now();
+    item.planType = rateLimits.planType || item.planType || null;
+    item.lastRateLimits = {
+      planType: rateLimits.planType ?? item.planType ?? null,
+      primary: rateLimits.primary ? structuredClone(rateLimits.primary) : null,
+      secondary: rateLimits.secondary ? structuredClone(rateLimits.secondary) : null,
+      credits: rateLimits.credits ? structuredClone(rateLimits.credits) : null,
+      ordinaryUsageAllowed: rateLimits.ordinaryUsageAllowed !== false,
+      updatedAt: rateLimits.fetchedAt || now,
+    };
+
+    if (authSnapshot && extractAccountMetaFromAuthSnapshot(authSnapshot)?.id === id) {
+      item.authSnapshot = authSnapshot;
+    }
+
+    await this.save();
+    return structuredClone(item.lastRateLimits);
   }
 }

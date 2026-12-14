@@ -287,3 +287,147 @@ test("CodexAcpBridge.switchManagedAccount 切换账号并自动重启连接刷�
     await fs.rm(codexHome, { recursive: true, force: true });
   }
 });
+
+test("AccountManager 支持在隔离目录探测各账号额度、回写更新凭据与重置时间", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-quota-data-"));
+  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), "codex-quota-home-"));
+
+  try {
+    const jwtA = makeFakeJwt({
+      email: "active@example.com",
+      "https://api.openai.com/auth": { chatgpt_plan_type: "plus", chatgpt_account_id: "uuid-active" },
+    });
+    const jwtB = makeFakeJwt({
+      email: "backup@example.com",
+      "https://api.openai.com/auth": { chatgpt_plan_type: "pro", chatgpt_account_id: "uuid-backup" },
+    });
+
+    await fs.writeFile(
+      path.join(codexHome, "auth.json"),
+      JSON.stringify({
+        auth_mode: "chatgpt",
+        tokens: { id_token: jwtA, access_token: "tok-a", refresh_token: "ref-a", account_id: "uuid-active" },
+      }),
+      "utf-8",
+    );
+
+    const createStream = () => {
+      const clientToAgent = new TransformStream();
+      const agentToClient = new TransformStream();
+      const mockAgent = createAcpAgent({ name: "mock-codex" });
+      mockAgent.onRequest(AGENT_METHODS.initialize, async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentInfo: { name: "mock-codex", version: "1.0.0" },
+        agentCapabilities: {},
+      }));
+      mockAgent.onRequest("authentication/status", undefined, async () => ({
+        type: "chat-gpt",
+        email: "active@example.com",
+      }));
+      mockAgent.onRequest("session/options", undefined, async () => ({ configOptions: [], modes: {} }));
+      mockAgent.onRequest(AGENT_METHODS.session_list, async () => ({ sessions: [] }));
+      const conn = mockAgent.connect({
+        readable: clientToAgent.readable,
+        writable: agentToClient.writable,
+      });
+      return {
+        stream: { readable: agentToClient.readable, writable: clientToAgent.writable },
+        dispose: () => conn.close(),
+      };
+    };
+
+    const bridge = new CodexAcpBridge({
+      dataDir,
+      codexHome,
+      defaultCwd: process.cwd(),
+      createStream,
+      readRateLimits: async ({ isActive, accountId }) => {
+        if (isActive || accountId === "uuid-active") {
+          return {
+            ordinaryUsageAllowed: true,
+            rateLimits: {
+              limitId: "codex",
+              planType: "plus",
+              primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: 1800003600 },
+              secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 1800500000 },
+            },
+          };
+        }
+        if (accountId === "uuid-backup") {
+          return {
+            ordinaryUsageAllowed: false,
+            rateLimits: {
+              limitId: "codex",
+              planType: "pro",
+              primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1800009000 },
+              secondary: { usedPercent: 55, windowDurationMins: 10080, resetsAt: 1800600000 },
+              credits: { hasCredits: true, unlimited: false, balance: "12.50" },
+            },
+          };
+        }
+        return null;
+      },
+    });
+
+    try {
+      await bridge.getAuthStatus({ refresh: true });
+      await bridge.accountManager.load();
+
+      // 加入备用 ChatGPT 账号和 API Key 账号
+      const backupMeta = extractAccountMetaFromAuthSnapshot({
+        auth_mode: "chatgpt",
+        tokens: { id_token: jwtB, access_token: "tok-b", refresh_token: "ref-b", account_id: "uuid-backup" },
+      });
+      bridge.accountManager.accounts.set(backupMeta.id, {
+        id: backupMeta.id,
+        accountId: backupMeta.accountId,
+        authMode: "chatgpt",
+        email: "backup@example.com",
+        planType: "pro",
+        alias: "备用Pro",
+        source: "login",
+        addedAt: Date.now(),
+        lastUsedAt: Date.now() - 1000,
+        authSnapshot: {
+          auth_mode: "chatgpt",
+          tokens: { id_token: jwtB, access_token: "tok-b", refresh_token: "ref-b", account_id: "uuid-backup" },
+        },
+      });
+      await bridge.accountManager.addAccountWithApiKey({ apiKey: "sk-test-skip-quota", alias: "API号" });
+
+      // 验证 withIsolatedAccountHome 不会修改主 ~/.codex/auth.json 且可安全回写新 token
+      const isolated = await bridge.accountManager.withIsolatedAccountHome(backupMeta.id, async (tmpHome) => {
+        const cfg = await fs.readFile(path.join(tmpHome, "config.toml"), "utf-8");
+        assert.match(cfg, /cli_auth_credentials_store = "file"/);
+        const snap = JSON.parse(await fs.readFile(path.join(tmpHome, "auth.json"), "utf-8"));
+        snap.tokens.access_token = "tok-b-refreshed";
+        await fs.writeFile(path.join(tmpHome, "auth.json"), JSON.stringify(snap), "utf-8");
+        return "ok";
+      });
+      assert.equal(isolated.result, "ok");
+      assert.equal(isolated.refreshedAuthSnapshot?.tokens?.access_token, "tok-b-refreshed");
+      const mainAuth = JSON.parse(await fs.readFile(path.join(codexHome, "auth.json"), "utf-8"));
+      assert.equal(mainAuth.tokens.access_token, "tok-a");
+
+      // 全量刷新额度应同时刷新当前号和备用 ChatGPT 号，并跳过 API Key 号
+      const refreshAll = await bridge.refreshManagedAccountRateLimits();
+      assert.equal(refreshAll.refreshedCount, 2);
+      assert.equal(refreshAll.skippedCount, 1);
+      assert.equal(refreshAll.failedCount, 0);
+
+      const activeRec = refreshAll.accounts.find((a) => a.id === "chatgpt:uuid-active");
+      const backupRec = refreshAll.accounts.find((a) => a.id === "chatgpt:uuid-backup");
+      assert.equal(activeRec?.lastRateLimits?.primary?.leftPercent, 80);
+      assert.equal(activeRec?.lastRateLimits?.primary?.resetsAtMs, 1800003600 * 1000);
+      assert.equal(backupRec?.lastRateLimits?.primary?.leftPercent, 0);
+      assert.equal(backupRec?.lastRateLimits?.primary?.resetsAtMs, 1800009000 * 1000);
+      assert.equal(backupRec?.lastRateLimits?.secondary?.resetsAtMs, 1800600000 * 1000);
+      assert.equal(backupRec?.lastRateLimits?.credits?.balance, "12.50");
+    } finally {
+      await bridge.close();
+    }
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+    await fs.rm(codexHome, { recursive: true, force: true });
+  }
+});
