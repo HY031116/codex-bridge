@@ -324,6 +324,8 @@ export function extractRolloutHandoverContext(rolloutPath) {
           for (const fp of extractPatchPaths(pl.input)) {
             modifiedFiles.add(fp);
           }
+        } else if (typeof pl.input === "string" && pl.input.trim()) {
+          commandsRun.push(pl.input.trim().slice(0, 200));
         }
       } else if (pl.type === "function_call") {
         try {
@@ -2749,9 +2751,16 @@ export class CodexAcpBridge {
           ? this.pluginSettings.defaultModelId
           : availableModels[0] || null);
 
-    const recentProgress = assistantUpdates
-      .slice(-6)
-      .map((txt, idx) => `${idx + 1}. ${txt.slice(0, 600)}`)
+    const boundedGoals =
+      originalGoals.length <= 5
+        ? originalGoals
+        : [...originalGoals.slice(0, 2), ...originalGoals.slice(-3)];
+    const recentSlice = assistantUpdates.slice(-6);
+    const recentProgress = recentSlice
+      .map((txt, idx) => {
+        const limit = idx === recentSlice.length - 1 ? 1200 : 400;
+        return `${idx + 1}. ${txt.slice(0, limit)}`;
+      })
       .join("\n\n");
 
     const lines = [
@@ -2767,8 +2776,8 @@ export class CodexAcpBridge {
         ? `- 原模型：${prevModelId}${!modelStillSupported && recommendedModelId ? `（当前账号不可用，建议改用 ${recommendedModelId}）` : ""}`
         : null,
       lastError ? `- 中断/报错原因：${lastError}` : null,
-      originalGoals.length > 0
-        ? `\n### 原始任务目标\n${originalGoals.map((g, i) => `${i + 1}. ${g.slice(0, 1500)}`).join("\n\n")}`
+      boundedGoals.length > 0
+        ? `\n### 原始任务目标\n${boundedGoals.map((g, i) => `${i + 1}. ${g.slice(0, 1500)}`).join("\n\n")}`
         : null,
       recentProgress ? `\n### 近期执行进度与阶段结论\n${recentProgress}` : null,
       modifiedFiles.length > 0
