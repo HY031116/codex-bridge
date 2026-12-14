@@ -805,3 +805,217 @@ test("CodexAcpBridge 支持图片附件透传与 watches 活跃联动状态探�
     await fs.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("CodexAcpBridge 切号后自动隔离其他账号会话、阻止跨账号直连并生成完整 rollout 接力交接包", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-handover-"));
+  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), "codex-home-handover-"));
+  let currentEmail = "acctA@example.com";
+  let currentAccountUuid = "acct-uuid-A";
+  let currentModels = [
+    { value: "gpt-6.3-astra", name: "GPT-6.3 Astra" },
+    { value: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
+  ];
+  let sessionCounter = 0;
+
+  // 写入模拟 rollout JSONL（带 creator_account_id、注入包裹文本、真实任务目标、apply_patch 改动与 usage limit 报错）
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "14");
+  await fs.mkdir(rolloutDir, { recursive: true });
+  const sessAId = "sess_acct_1";
+  const rolloutPath = path.join(rolloutDir, `rollout-2026-12-14-${sessAId}.jsonl`);
+  await fs.writeFile(
+    rolloutPath,
+    [
+      JSON.stringify({
+        timestamp: "2026-12-14T03:00:00Z",
+        type: "session_meta",
+        payload: {
+          session_id: sessAId,
+          cwd: process.cwd(),
+          account_scoped: true,
+          creator_account_id: "acct-uuid-A",
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-14T03:00:01Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: "# AGENTS.md instructions for repo\n..." },
+            { type: "input_text", text: "<environment_context>\n  <cwd>D:\\demo</cwd>\n</environment_context>" },
+          ],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-14T03:00:02Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "完成阶段二：重构房间生成与导演预算，并运行双人回归测试" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-14T03:01:00Z",
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          name: "apply_patch",
+          input: "*** Begin Patch\n*** Update File: Source/GameMode.cpp\n@@\n+int x = 1;\n*** End Patch",
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-14T03:02:00Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "已完成 20/35 房寻路验证，准备继续 4 人压力回归。" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-14T03:03:00Z",
+        type: "event_msg",
+        payload: {
+          type: "task_complete",
+          error: { message: "You’ve hit your usage limit. Try again later." },
+        },
+      }),
+    ].join("\n"),
+    "utf-8",
+  );
+
+  // 写入账号 A 的 auth.json
+  await fs.writeFile(
+    path.join(codexHome, "auth.json"),
+    JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: currentAccountUuid } }),
+    "utf-8",
+  );
+
+  const createStream = () => {
+    const clientToAgent = new TransformStream();
+    const agentToClient = new TransformStream();
+    const mockAgent = createAcpAgent({ name: "mock-acct-agent" });
+
+    mockAgent.onRequest(AGENT_METHODS.initialize, async () => ({
+      protocolVersion: PROTOCOL_VERSION,
+      agentInfo: { name: "mock-codex", version: "1.0.0" },
+      agentCapabilities: {},
+    }));
+    mockAgent.onRequest("authentication/status", undefined, async () => ({
+      type: "chat-gpt",
+      email: currentEmail,
+    }));
+    mockAgent.onRequest("session/options", undefined, async () => ({
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: currentModels[0].value,
+          options: currentModels,
+        },
+      ],
+      modes: {
+        currentModeId: "agent",
+        availableModes: [{ id: "agent", name: "Agent" }],
+      },
+    }));
+    mockAgent.onRequest(AGENT_METHODS.session_new, async () => {
+      sessionCounter += 1;
+      return {
+        sessionId: sessionCounter === 1 ? sessAId : `sess_acct_${sessionCounter}`,
+        modes: { currentModeId: "agent", availableModes: [{ id: "agent", name: "Agent" }] },
+        models: {
+          currentModelId: currentModels[0].value,
+          availableModels: currentModels.map((m) => ({ modelId: m.value, name: m.name })),
+        },
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: currentModels[0].value,
+            options: currentModels,
+          },
+        ],
+      };
+    });
+    mockAgent.onRequest(AGENT_METHODS.session_list, async () => ({ sessions: [] }));
+    mockAgent.onRequest(AGENT_METHODS.session_set_config_option, async () => ({}));
+
+    const agentConn = mockAgent.connect({
+      readable: clientToAgent.readable,
+      writable: agentToClient.writable,
+    });
+    return {
+      stream: { readable: agentToClient.readable, writable: clientToAgent.writable },
+      dispose: () => agentConn.close(),
+    };
+  };
+
+  const bridge = new CodexAcpBridge({
+    dataDir,
+    codexHome,
+    defaultCwd: process.cwd(),
+    createStream,
+  });
+
+  try {
+    await bridge.getAuthStatus({ refresh: true });
+    const createdA = await bridge.startSession({ cwd: process.cwd(), title: "阶段二任务" });
+    assert.equal(createdA.sessionId, sessAId);
+    assert.equal(createdA.accountId, "acct-uuid-A");
+    assert.equal(createdA.isOtherAccount, false);
+
+    // 切换到账号 B（且新账号不支持 gpt-6.3-astra）
+    currentEmail = "acctB@example.com";
+    currentAccountUuid = "acct-uuid-B";
+    currentModels = [{ value: "gpt-5.3-codex", name: "GPT-5.3 Codex" }];
+    await fs.writeFile(
+      path.join(codexHome, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: currentAccountUuid } }),
+      "utf-8",
+    );
+
+    await bridge.reconnect({ cwd: process.cwd(), refreshOptions: true });
+    const listAfterSwitch = await bridge.listSessions();
+    assert.equal(listAfterSwitch.currentAccountId, "acct-uuid-B");
+    assert.equal(listAfterSwitch.otherAccountCount, 1);
+    assert.equal(listAfterSwitch.activeSessionId, null);
+
+    const oldRow = listAfterSwitch.sessions.find((s) => s.sessionId === sessAId);
+    assert.equal(oldRow.isOtherAccount, true);
+
+    // 禁止直接向其他账号会话续发消息
+    await assert.rejects(
+      () => bridge.sendPrompt({ sessionId: sessAId, prompt: "继续" }),
+      /属于其他 Codex 账号/,
+    );
+
+    // 获取跨账号只读快照（应回填 rollout 预览与错误）
+    const crossSnap = await bridge.getSessionSnapshot(sessAId, { hydrate: true });
+    assert.equal(crossSnap.isOtherAccount, true);
+    assert.match(crossSnap.lastError, /usage limit/i);
+    assert.equal(crossSnap.timeline.some((i) => i.text.includes("重构房间生成")), true);
+
+    // 准备交给 Antigravity 主导接力的交接包
+    const handover = await bridge.prepareHandover({ sessionId: sessAId });
+    assert.equal(handover.isOtherAccount, true);
+    assert.equal(handover.sourceAccountId, "acct-uuid-A");
+    assert.equal(handover.currentAccountId, "acct-uuid-B");
+    assert.equal(handover.modelStillSupported, false);
+    assert.equal(handover.recommendedModelId, "gpt-5.3-codex");
+    assert.deepEqual(handover.originalGoals, ["完成阶段二：重构房间生成与导演预算，并运行双人回归测试"]);
+    assert.deepEqual(handover.modifiedFiles, ["Source/GameMode.cpp"]);
+    assert.match(handover.handoverText, /Completed|已完成 20\/35 房寻路验证/);
+    assert.match(handover.handoverText, /usage limit/i);
+  } finally {
+    await bridge.close();
+    await fs.rm(dataDir, { recursive: true, force: true });
+    await fs.rm(codexHome, { recursive: true, force: true });
+  }
+});

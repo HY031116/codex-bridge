@@ -1588,6 +1588,90 @@
         background: var(--accent);
         flex-shrink: 0;
       }
+      .thread-acct-badge {
+        font-size: 9.5px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: var(--warn-soft);
+        border: 1px solid rgba(251, 191, 36, 0.34);
+        color: var(--warn);
+        flex-shrink: 0;
+        line-height: 15px;
+      }
+      .other-acct-toggle-wrap {
+        margin-top: 8px;
+        padding-top: 6px;
+        border-top: 1px dashed var(--border-2);
+      }
+      .other-acct-toggle-btn {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 6px 8px;
+        border-radius: 8px;
+        border: 1px solid var(--border-2);
+        background: transparent;
+        color: var(--fg-2);
+        font-family: inherit;
+        font-size: 11px;
+        cursor: pointer;
+        transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+      }
+      .other-acct-toggle-btn:hover {
+        background: var(--bg-hover);
+        color: var(--fg-1);
+        border-color: var(--border-1);
+      }
+      .other-acct-toggle-btn.active {
+        background: var(--warn-soft);
+        color: var(--warn);
+        border-color: rgba(251, 191, 36, 0.32);
+      }
+      .handover-banner {
+        display: none;
+        padding: 0 16px 8px;
+        flex-shrink: 0;
+      }
+      .handover-banner.open {
+        display: block;
+      }
+      .handover-card {
+        border: 1px solid rgba(96, 165, 250, 0.36);
+        background: var(--accent-soft);
+        border-radius: 14px;
+        padding: 10px 13px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .handover-info {
+        min-width: 0;
+        flex: 1 1 200px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .handover-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--fg-1);
+      }
+      .handover-sub {
+        font-size: 11px;
+        color: var(--fg-2);
+        line-height: 1.4;
+      }
+      .handover-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        flex-shrink: 0;
+      }
       .project-count {
         font-size: 10.5px;
         color: var(--fg-3);
@@ -1944,6 +2028,7 @@
               <span id="headerTitleText" class="header-title-text">新聊天</span>
               <span id="headerProjectBadge" class="header-project-badge" style="display:none"></span>
               <span id="headerWorktreeBadge" class="header-project-badge" style="display:none;color:var(--purple);border-color:rgba(196,181,253,0.28)"></span>
+              <span id="headerOtherAcctBadge" class="header-project-badge" style="display:none;color:var(--warn);border-color:rgba(251,191,36,0.34);background:var(--warn-soft)" title="此会话属于其他 Codex 账号，只读展示并支持交给 Antigravity 接力继续">跨账号</span>
               <span id="hostWatchBadge" class="header-watch-badge" style="display:none" title="Antigravity 正在后台事件监听此会话，完成或待审批时会自动唤醒">
                 <span class="header-watch-dot"></span>
                 <span class="header-watch-text">主对话监听中</span>
@@ -2017,6 +2102,19 @@
               <polyline points="19 12 12 19 5 12"></polyline>
             </svg>
           </button>
+        </div>
+
+        <div id="handoverBanner" class="handover-banner">
+          <div class="col handover-card">
+            <div class="handover-info">
+              <div id="handoverTitle" class="handover-title">跨账号只读会话</div>
+              <div id="handoverSub" class="handover-sub">该会话属于其他 Codex 账号，无法在当前账号下直接续跑；可交由 Antigravity 读取原进度并在新账号下接力继续。</div>
+            </div>
+            <div class="handover-actions">
+              <button id="handoverRelayBtn" type="button" class="btn primary" style="height:28px">交给 Antigravity 接力继续</button>
+              <button id="handoverCopyBtn" type="button" class="btn" style="height:28px">复制接力上下文</button>
+            </div>
+          </div>
         </div>
 
         <div id="permBanner" class="perm-banner">

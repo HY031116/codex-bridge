@@ -80,6 +80,7 @@ const el = {
   headerTitleText: document.getElementById("headerTitleText"),
   headerProjectBadge: document.getElementById("headerProjectBadge"),
   headerWorktreeBadge: document.getElementById("headerWorktreeBadge"),
+  headerOtherAcctBadge: document.getElementById("headerOtherAcctBadge"),
   hostWatchBadge: document.getElementById("hostWatchBadge"),
   headerQuotaPill: document.getElementById("headerQuotaPill"),
   autoHandoffBtn: document.getElementById("autoHandoffBtn"),
@@ -96,6 +97,11 @@ const el = {
   timelineScroll: document.getElementById("timelineScroll"),
   timeline: document.getElementById("timeline"),
   scrollBottomBtn: document.getElementById("scrollBottomBtn"),
+  handoverBanner: document.getElementById("handoverBanner"),
+  handoverTitle: document.getElementById("handoverTitle"),
+  handoverSub: document.getElementById("handoverSub"),
+  handoverRelayBtn: document.getElementById("handoverRelayBtn"),
+  handoverCopyBtn: document.getElementById("handoverCopyBtn"),
   permBanner: document.getElementById("permBanner"),
   permTitle: document.getElementById("permTitle"),
   permDetail: document.getElementById("permDetail"),
@@ -156,6 +162,9 @@ const state = {
   respondingPermissionId: null,
   connected: false,
   authStatus: null,
+  currentAccountId: null,
+  otherAccountCount: 0,
+  showOtherAccountSessions: false,
   authStale: false,
   codexBinaryVersion: null,
   codexBinaryPath: null,
@@ -414,7 +423,7 @@ function collectKnownProjects() {
   for (const r of state.workspaceRoots || []) add(r);
   for (const p of state.projectPrefs.pinnedProjects || []) add(p);
   for (const s of state.sessions) {
-    if (s.cwd) add(s.cwd);
+    if (s.cwd && (state.showOtherAccountSessions || !s.isOtherAccount)) add(s.cwd);
   }
   return Array.from(map.values());
 }
@@ -565,12 +574,24 @@ function updateRunTimer() {
 function applyServerSnapshot(payload, meta = null) {
   if (!payload || typeof payload !== "object") return;
   const isStaleRequest = Boolean(meta?.requestSeq && meta.requestSeq < state.snapshotSeq);
+  const prevAccountId = state.currentAccountId;
   if (payload.pluginRoot) {
     state.pluginRoot = payload.pluginRoot;
   }
   if (payload.authStatus !== undefined) {
     state.authStatus = payload.authStatus;
   }
+  if (payload.currentAccountId !== undefined) {
+    state.currentAccountId = payload.currentAccountId;
+  } else if (payload.authStatus?.accountId !== undefined) {
+    state.currentAccountId = payload.authStatus.accountId;
+  }
+  if (typeof payload.otherAccountCount === "number") {
+    state.otherAccountCount = payload.otherAccountCount;
+  }
+  const accountSwitched = Boolean(
+    prevAccountId && state.currentAccountId && prevAccountId !== state.currentAccountId,
+  );
   if (payload.authStale !== undefined) {
     state.authStale = Boolean(payload.authStale);
   }
@@ -620,6 +641,19 @@ function applyServerSnapshot(payload, meta = null) {
   }
   if (Array.isArray(payload.sessions)) {
     state.sessions = payload.sessions;
+    if (typeof payload.otherAccountCount !== "number") {
+      state.otherAccountCount = payload.sessions.filter((s) => s.isOtherAccount).length;
+    }
+  }
+  if (accountSwitched && !state.showOtherAccountSessions) {
+    state.activeSessionId = payload.activeSessionId || null;
+    state.lastRenderedSignature = "";
+    if (!state.activeSessionId) {
+      state.draftingNew = true;
+      state.session = null;
+    } else {
+      state.draftingNew = false;
+    }
   }
   if (!state.draftingNew && !isStaleRequest) {
     if (payload.activeSessionId !== undefined && !state.activeSessionId) {
@@ -633,41 +667,47 @@ function applyServerSnapshot(payload, meta = null) {
         state.activeSessionId && sid && sid !== state.activeSessionId && meta?.expectedSessionId && meta.expectedSessionId !== state.activeSessionId,
       );
       if (!switchedAway) {
-        const prevStatus = sid ? state.prevSessionStatus.get(sid) : undefined;
-        state.session = s;
-        if (sid) {
-          state.activeSessionId = sid;
-          if (document.activeElement !== el.titleInput) {
-            el.titleInput.value = s.title || "";
+        if (!state.showOtherAccountSessions && s?.isOtherAccount) {
+          state.activeSessionId = payload.activeSessionId || null;
+          state.session = null;
+          state.draftingNew = !state.activeSessionId;
+        } else {
+          const prevStatus = sid ? state.prevSessionStatus.get(sid) : undefined;
+          state.session = s;
+          if (sid) {
+            state.activeSessionId = sid;
+            if (document.activeElement !== el.titleInput) {
+              el.titleInput.value = s.title || "";
+            }
+            state.prevSessionStatus.set(sid, s.status || "idle");
           }
-          state.prevSessionStatus.set(sid, s.status || "idle");
-        }
-        if (s?.status === "running" && !state.runStartedAt) {
-          state.runStartedAt = Date.now();
-        } else if (s?.status !== "running") {
-          state.runStartedAt = null;
-        }
+          if (s?.status === "running" && !state.runStartedAt) {
+            state.runStartedAt = Date.now();
+          } else if (s?.status !== "running") {
+            state.runStartedAt = null;
+          }
 
-        // 开启“自动回传”时，检测到会话从运行中/审批中完成为 idle，自动把结构化交接摘要发回主对话
-        if (
-          state.autoHandoff &&
-          state.canMessageHost &&
-          s &&
-          sid &&
-          (prevStatus === "running" || prevStatus === "waiting_permission") &&
-          s.status === "idle"
-        ) {
-          const lastAssistant = [...(s.timeline || [])].reverse().find((i) => i.kind === "assistant");
-          const handoffKey = `${sid}:${lastAssistant?.id || s.lastTurnId || s.updatedAt}`;
-          if (lastAssistant?.text && state.lastAutoHandoffKey.get(sid) !== handoffKey) {
-            state.lastAutoHandoffKey.set(sid, handoffKey);
-            void app
-              .sendMessage({
-                role: "user",
-                content: [{ type: "text", text: buildStructuredHandoffText(s) }],
-              })
-              .then(() => showToast("已自动将 Codex 结果回传给 Antigravity"))
-              .catch(() => {});
+          // 开启“自动回传”时，检测到会话从运行中/审批中完成为 idle，自动把结构化交接摘要发回主对话
+          if (
+            state.autoHandoff &&
+            state.canMessageHost &&
+            s &&
+            sid &&
+            (prevStatus === "running" || prevStatus === "waiting_permission") &&
+            s.status === "idle"
+          ) {
+            const lastAssistant = [...(s.timeline || [])].reverse().find((i) => i.kind === "assistant");
+            const handoffKey = `${sid}:${lastAssistant?.id || s.lastTurnId || s.updatedAt}`;
+            if (lastAssistant?.text && state.lastAutoHandoffKey.get(sid) !== handoffKey) {
+              state.lastAutoHandoffKey.set(sid, handoffKey);
+              void app
+                .sendMessage({
+                  role: "user",
+                  content: [{ type: "text", text: buildStructuredHandoffText(s) }],
+                })
+                .then(() => showToast("已自动将 Codex 结果回传给 Antigravity"))
+                .catch(() => {});
+            }
           }
         }
       }
@@ -737,7 +777,15 @@ function renderSidebar() {
   const hiddenSet = new Set((state.projectPrefs.hiddenProjects || []).map(pathKey));
   const pluginKey = state.pluginRoot ? pathKey(state.pluginRoot) : "";
 
-  const filteredSessions = state.sessions.filter((s) => {
+  const accountScopedSessions = state.showOtherAccountSessions
+    ? state.sessions
+    : state.sessions.filter((s) => !s.isOtherAccount);
+  const otherAccountTotal = Math.max(
+    state.otherAccountCount || 0,
+    state.sessions.filter((s) => s.isOtherAccount).length,
+  );
+
+  const filteredSessions = accountScopedSessions.filter((s) => {
     if (!query) return true;
     return (
       String(s.title || "").toLowerCase().includes(query) ||
@@ -786,6 +834,9 @@ function renderSidebar() {
     const watchDot = s.watchedByHost
       ? `<span class="thread-watch-dot" title="主对话联动监听中"></span>`
       : "";
+    const acctBadge = s.isOtherAccount
+      ? `<span class="thread-acct-badge" title="属于其他 Codex 账号（点击查看并可交给 Antigravity 接力继续）">跨账号</span>`
+      : "";
     const spinning =
       s.status === "running" || s.status === "waiting_permission"
         ? `<span class="thread-spinner"></span>`
@@ -794,6 +845,7 @@ function renderSidebar() {
       <div class="thread-row ${active} ${menuOpen}">
         <button type="button" class="thread-btn ${flat ? "flat" : ""}" data-select-session="${escapeHtml(s.sessionId)}" title="${escapeHtml(s.title)}">
           <span class="thread-title">${escapeHtml(s.title)}</span>
+          ${acctBadge}
           ${watchDot}
           ${spinning}
         </button>
@@ -838,6 +890,18 @@ function renderSidebar() {
   );
   const recentRows = orphanSessions.slice(0, 12).map((s) => renderThreadRow(s, true)).join("");
 
+  const otherAcctToggleHtml =
+    otherAccountTotal > 0 || state.showOtherAccountSessions
+      ? `
+        <div class="other-acct-toggle-wrap">
+          <button id="toggleOtherAccountsBtn" type="button" class="other-acct-toggle-btn ${state.showOtherAccountSessions ? "active" : ""}" title="切换账号后默认只显示当前账号的对话记录；开启后可查看其他账号未完成任务并交给 Antigravity 接力继续">
+            <span>${state.showOtherAccountSessions ? "仅看当前账号" : `显示其他账号 (${otherAccountTotal})`}</span>
+            <span>${state.showOtherAccountSessions ? "已展开" : "接力"}</span>
+          </button>
+        </div>
+      `
+      : "";
+
   el.sidebarList.innerHTML = `
     <div class="side-section-head">
       <span class="side-section-label">项目</span>
@@ -849,6 +913,7 @@ function renderSidebar() {
         ? `<div class="side-section-head"><span class="side-section-label">其他会话</span></div>${recentRows}`
         : ""
     }
+    ${otherAcctToggleHtml}
   `;
 
   if (state.editingSessionId) {
@@ -912,16 +977,27 @@ function renderHeaderAndControls() {
     el.headerWorktreeBadge.title = "";
   }
 
+  if (el.headerOtherAcctBadge) {
+    el.headerOtherAcctBadge.style.display = !isDraft && s?.isOtherAccount ? "inline-block" : "none";
+  }
+
   if (el.hostWatchBadge) {
     el.hostWatchBadge.style.display = !isDraft && s?.watchedByHost ? "inline-flex" : "none";
   }
 
+  const isOtherAcct = Boolean(!isDraft && s?.isOtherAccount);
   const st = s?.status || "idle";
   const isRunning = !isDraft && (st === "running" || st === "waiting_permission");
   el.stopBtn.style.display = isRunning ? "inline-flex" : "none";
-  el.promptInput.placeholder = isRunning
-    ? "运行中，输入内容可直接向 Codex 插话"
-    : "和 Codex 一起工作，输入 / 查看快捷命令";
+  el.promptInput.disabled = isOtherAcct;
+  el.sendBtn.disabled = isOtherAcct;
+  if (el.imageAttachBtn) el.imageAttachBtn.disabled = isOtherAcct;
+  if (el.slashBtn) el.slashBtn.disabled = isOtherAcct;
+  el.promptInput.placeholder = isOtherAcct
+    ? "该会话属于其他账号，请点击上方「交给 Antigravity 接力继续」"
+    : isRunning
+      ? "运行中，输入内容可直接向 Codex 插话"
+      : "和 Codex 一起工作，支持粘贴图片、输入 / 查看快捷命令";
 
   // 严格按宿主能力显示/隐藏（如左侧全局视图没有关联对话，隐藏对话联动按钮）
   el.autoHandoffBtn.style.display = state.canMessageHost ? "inline-flex" : "none";
@@ -1395,7 +1471,13 @@ function renderTimeline() {
 
   const errorHtml =
     s?.lastError && !isRunning
-      ? `<div class="error-card"><div class="error-card-msg">${escapeHtml(s.lastError)}</div><button type="button" class="btn danger" data-retry-last="1" style="height:26px;flex-shrink:0">重试</button></div>`
+      ? `<div class="error-card">
+          <div class="error-card-msg">${escapeHtml(s.lastError)}</div>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            ${!s.isOtherAccount ? `<button type="button" class="btn danger" data-retry-last="1" style="height:26px">重试</button>` : ""}
+            <button type="button" class="btn primary" data-handover-session="${escapeHtml(s.sessionId)}" style="height:26px">${state.canMessageHost ? "交给 Antigravity 接力" : "复制接力上下文"}</button>
+          </div>
+        </div>`
       : "";
 
   const elapsedSecs = state.runStartedAt
@@ -1694,6 +1776,28 @@ function renderAccountFooter() {
   }
 }
 
+function renderHandoverBanner() {
+  if (!el.handoverBanner) return;
+  const s = state.session;
+  const isDraft = state.draftingNew || !s;
+  const show = !isDraft && Boolean(s?.isOtherAccount);
+  el.handoverBanner.classList.toggle("open", show);
+  if (!show) return;
+
+  const acctHint = s.accountEmail || s.accountId ? `（${s.accountEmail || s.accountId.slice(0, 8)}）` : "";
+  if (el.handoverTitle) {
+    el.handoverTitle.textContent = `跨账号只读会话${acctHint}`;
+  }
+  if (el.handoverSub) {
+    el.handoverSub.textContent = state.canMessageHost
+      ? "该会话属于其他 Codex 账号，无法在当前账号直接续跑；点击右侧由 Antigravity 读取原进度并在当前账号接力继续。"
+      : "该会话属于其他 Codex 账号，可复制完整接力上下文并粘贴到 Antigravity 对话中继续任务。";
+  }
+  if (el.handoverRelayBtn) {
+    el.handoverRelayBtn.style.display = state.canMessageHost ? "inline-flex" : "none";
+  }
+}
+
 function render() {
   renderSidebar();
   renderQuotaDisplay();
@@ -1701,6 +1805,7 @@ function render() {
   renderHeaderAndControls();
   renderConfigDrawer();
   renderTimeline();
+  renderHandoverBanner();
   renderPermissions();
   if (el.settingsModal?.classList.contains("open")) {
     renderSettingsRuntimeAndProjects();
@@ -2060,6 +2165,10 @@ function openThreadContextMenu(sessionId, anchorEl) {
     preferUp: false,
     items: [
       {
+        label: state.canMessageHost ? "交给 Antigravity 接力" : "复制接力上下文",
+        onSelect: () => triggerAntigravityHandover(sessionId, { copyOnly: !state.canMessageHost }),
+      },
+      {
         label: "重命名",
         onSelect: () => {
           state.editingSessionId = sessionId;
@@ -2375,6 +2484,25 @@ el.sidebarList.addEventListener("focusout", async (e) => {
 el.sidebarList.onclick = async (e) => {
   if (e.target.closest("[data-inline-rename]")) return;
 
+  if (e.target.closest("#toggleOtherAccountsBtn")) {
+    state.showOtherAccountSessions = !state.showOtherAccountSessions;
+    if (!state.showOtherAccountSessions && state.session?.isOtherAccount) {
+      const nextOwn = state.sessions.find((s) => !s.isOtherAccount);
+      if (nextOwn) {
+        state.draftingNew = false;
+        state.activeSessionId = nextOwn.sessionId;
+        state.lastRenderedSignature = "";
+        renderSidebar();
+        await fetchSnapshot(nextOwn.sessionId, { hydrate: true });
+      } else {
+        startNewDraft(state.defaultCwd, false);
+      }
+    } else {
+      renderSidebar();
+    }
+    return;
+  }
+
   if (e.target.closest("#addProjectToggleBtn")) {
     el.sideSearchWrap.classList.remove("open");
     el.searchToggleBtn.classList.remove("active");
@@ -2663,6 +2791,15 @@ el.timeline.onclick = async (e) => {
   if (emptyProj) {
     e.stopPropagation();
     openProjectPopover(emptyProj, false);
+    return;
+  }
+
+  const handoverBtn = e.target.closest("[data-handover-session]");
+  if (handoverBtn) {
+    const sid = handoverBtn.getAttribute("data-handover-session");
+    if (sid) {
+      await triggerAntigravityHandover(sid, { copyOnly: !state.canMessageHost });
+    }
     return;
   }
 
@@ -3081,6 +3218,85 @@ function buildStructuredHandoffText(session) {
     return `${headerLines.join("\n")}\n\n最新结论：\n${latest}`;
   }
   return `${headerLines.join("\n")}\n\n请调用 codex_get_session 获取最新完整进度。`;
+}
+
+/**
+ * 由 Antigravity 主导跨账号或断点接力继续未完成任务。
+ */
+async function triggerAntigravityHandover(sessionId, { copyOnly = false } = {}) {
+  const targetId = sessionId || state.activeSessionId;
+  if (!targetId) return;
+
+  let handover = null;
+  try {
+    const res = await app.callServerTool({
+      name: "codex_prepare_handover",
+      arguments: { sessionId: targetId },
+    });
+    handover = res?.structuredContent?.handover || null;
+  } catch {
+    // 兼容旧版未重载服务端：回退使用当前会话快照拼接交接摘要
+  }
+
+  const fallbackSession =
+    state.session?.sessionId === targetId
+      ? state.session
+      : state.sessions.find((s) => s.sessionId === targetId);
+  const handoverText =
+    handover?.handoverText || (fallbackSession ? buildStructuredHandoffText(fallbackSession) : "");
+
+  if (copyOnly || !state.canMessageHost) {
+    if (!handoverText) {
+      showToast("未找到可交接的会话上下文");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(handoverText);
+      showToast("已复制接力上下文，可粘贴给 Antigravity 继续");
+    } catch {
+      showToast("复制失败，请手动查看会话内容");
+    }
+    return;
+  }
+
+  const title = handover?.title || fallbackSession?.title || targetId;
+  const cwd = handover?.cwd || fallbackSession?.cwd || state.defaultCwd || "";
+  const wt = handover?.worktree;
+  const currentAcct = handover?.currentAccountLabel || state.authStatus?.label || "当前账号";
+  const errNote = handover?.lastError || fallbackSession?.lastError || "";
+
+  const relayMsg = [
+    `[Codex 跨账号接力请求] 请由 Antigravity 主导接力继续以下未完成任务：`,
+    `- 原会话 ID：${targetId}`,
+    `- 任务标题：${title}`,
+    cwd ? `- 工作区：${cwd}` : null,
+    wt?.branch ? `- 原隔离 Worktree：${wt.branch}（${wt.worktreePath}）` : null,
+    `- 当前活跃账号：${currentAcct}`,
+    errNote ? `- 原中断/报错原因：${errNote}` : null,
+    ``,
+    `请调用 \`codex_prepare_handover({ sessionId: "${targetId}" })\` 提取完整原始目标、近期进展与改动文件，核对工作区状态后，在当前账号下新建会话（\`codex_start_session\` + \`codex_send_prompt\`）继续推进未完成部分，并挂起后台监听。`,
+  ]
+    .filter((line) => line !== null)
+    .join("\n");
+
+  try {
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: relayMsg }],
+    });
+    showToast("已交给 Antigravity 主导接力继续");
+  } catch (err) {
+    showToast(err?.message || "发回 Antigravity 失败");
+  }
+}
+
+if (el.handoverRelayBtn) {
+  el.handoverRelayBtn.onclick = () =>
+    triggerAntigravityHandover(state.activeSessionId, { copyOnly: false });
+}
+if (el.handoverCopyBtn) {
+  el.handoverCopyBtn.onclick = () =>
+    triggerAntigravityHandover(state.activeSessionId, { copyOnly: true });
 }
 
 el.autoHandoffBtn.onclick = () => {

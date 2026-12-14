@@ -242,6 +242,22 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
       });
       assert.equal(settingsReset.structuredContent.pluginSettings.defaultModeId, "agent");
       assert.equal(settingsReset.structuredContent.pluginSettings.showQuota, true);
+
+      const started = await client.callTool({
+        name: "codex_start_session",
+        arguments: { cwd: expectedWs, title: "交接测试会话" },
+      });
+      const sid = started.structuredContent.session.sessionId;
+      await client.callTool({
+        name: "codex_send_prompt",
+        arguments: { sessionId: sid, prompt: "检查关卡生成逻辑", wait: true },
+      });
+      const handoverRes = await client.callTool({
+        name: "codex_prepare_handover",
+        arguments: { sessionId: sid },
+      });
+      assert.equal(handoverRes.structuredContent.handover.sessionId, sid);
+      assert.match(handoverRes.content[0].text, /检查关卡生成逻辑/);
     } finally {
       await bridge.close();
       await client.close();

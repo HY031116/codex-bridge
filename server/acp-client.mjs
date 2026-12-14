@@ -149,6 +149,226 @@ export function readDiskAuthFingerprint(codexHome = resolveCodexHomeDir()) {
 }
 
 /**
+ * 读取文件首行（用于快速扫描 Codex rollout JSONL 的 session_meta 头）。
+ */
+function readFirstLineSync(filePath, maxBytes = 65536) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+    if (bytesRead <= 0) return "";
+    const text = buf.toString("utf-8", 0, bytesRead);
+    const nl = text.indexOf("\n");
+    return nl >= 0 ? text.slice(0, nl) : text;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略关闭失败
+      }
+    }
+  }
+}
+
+/**
+ * 扫描本地 Codex sessions / archived_sessions 目录中的 rollout 元数据，建立 sessionId -> 账号归属与文件路径映射。
+ */
+export function scanCodexRolloutMetaMap(codexHome = resolveCodexHomeDir()) {
+  const map = new Map();
+  if (!codexHome) return map;
+  const roots = [path.join(codexHome, "sessions"), path.join(codexHome, "archived_sessions")];
+
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const fullPath = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(fullPath);
+      } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+        const firstLine = readFirstLineSync(fullPath);
+        if (!firstLine) continue;
+        try {
+          const parsed = JSON.parse(firstLine);
+          if (parsed?.type !== "session_meta" || !parsed?.payload) continue;
+          const sid = parsed.payload.session_id || parsed.payload.id;
+          if (!sid) continue;
+          map.set(sid, {
+            sessionId: sid,
+            rolloutPath: fullPath,
+            creatorAccountId: parsed.payload.creator_account_id || null,
+            accountScoped: Boolean(parsed.payload.account_scoped),
+            cwd: parsed.payload.cwd || null,
+          });
+        } catch {
+          // 忽略损坏的首行
+        }
+      }
+    }
+  };
+
+  for (const root of roots) {
+    walk(root);
+  }
+  return map;
+}
+
+/**
+ * 判断 rollout 用户消息块是否属于系统自动注入的 AGENTS.md 或环境上下文包裹块。
+ */
+function isInjectedContextText(text) {
+  const s = String(text || "").trimStart();
+  return (
+    s.startsWith("# AGENTS.md instructions for ") ||
+    s.startsWith("<environment_context>") ||
+    s.startsWith("<INSTRUCTIONS>")
+  );
+}
+
+/**
+ * 从 apply_patch 等补丁文本中提取涉及修改的文件路径。
+ */
+function extractPatchPaths(patchText) {
+  const files = [];
+  const regex = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/gm;
+  let m;
+  while ((m = regex.exec(String(patchText || ""))) !== null) {
+    const p = m[1].trim();
+    if (p) files.push(p);
+  }
+  return files;
+}
+
+/**
+ * 从本地 Codex rollout JSONL 文件中提取高保真的交接上下文与轻量时间线预览。
+ */
+export function extractRolloutHandoverContext(rolloutPath) {
+  if (!rolloutPath || !fs.existsSync(rolloutPath)) return null;
+  let raw = "";
+  try {
+    raw = fs.readFileSync(rolloutPath, "utf-8");
+  } catch {
+    return null;
+  }
+
+  let creatorAccountId = null;
+  let cwd = null;
+  const userPrompts = [];
+  const assistantMessages = [];
+  const modifiedFiles = new Set();
+  const commandsRun = [];
+  const previewTimeline = [];
+  let lastError = null;
+  let seq = 0;
+
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const ts = obj.timestamp ? Date.parse(obj.timestamp) : Date.now();
+    const pl = obj.payload;
+    if (!pl || typeof pl !== "object") continue;
+
+    if (obj.type === "session_meta") {
+      if (pl.creator_account_id) creatorAccountId = pl.creator_account_id;
+      if (pl.cwd) cwd = pl.cwd;
+      continue;
+    }
+
+    if (obj.type === "response_item") {
+      if (pl.type === "message" && (pl.role === "user" || pl.role === "assistant")) {
+        const parts = [];
+        for (const c of pl.content || []) {
+          if (c && typeof c.text === "string" && c.text.trim()) {
+            if (pl.role === "user" && isInjectedContextText(c.text)) continue;
+            parts.push(c.text.trim());
+          }
+        }
+        const joined = parts.join("\n\n").trim();
+        if (!joined) continue;
+        if (pl.role === "user") {
+          userPrompts.push(joined);
+          previewTimeline.push({
+            id: `rollout_u_${++seq}`,
+            kind: "user",
+            author: "user",
+            text: joined,
+            createdAt: ts,
+            updatedAt: ts,
+          });
+        } else {
+          assistantMessages.push(joined);
+          previewTimeline.push({
+            id: `rollout_a_${++seq}`,
+            kind: "assistant",
+            text: joined,
+            streaming: false,
+            createdAt: ts,
+            updatedAt: ts,
+          });
+        }
+      } else if (pl.type === "custom_tool_call") {
+        if (pl.name === "apply_patch") {
+          for (const fp of extractPatchPaths(pl.input)) {
+            modifiedFiles.add(fp);
+          }
+        }
+      } else if (pl.type === "function_call") {
+        try {
+          const args = typeof pl.arguments === "string" ? JSON.parse(pl.arguments) : pl.arguments;
+          if (args && typeof args === "object") {
+            const cmd = args.cmd || args.command;
+            if (typeof cmd === "string" && cmd.trim()) {
+              commandsRun.push(cmd.trim());
+            }
+            const fp = args.path || args.file_path;
+            if (typeof fp === "string" && fp.trim() && /write|edit|patch/i.test(pl.name || "")) {
+              modifiedFiles.add(fp.trim());
+            }
+          }
+        } catch {
+          // 忽略非 JSON 工具参数
+        }
+      }
+      continue;
+    }
+
+    if (obj.type === "event_msg") {
+      if (pl.type === "task_complete" && pl.error?.message) {
+        lastError = pl.error.message;
+      } else if (pl.type === "error" && (pl.message || pl.error?.message)) {
+        lastError = pl.message || pl.error?.message;
+      } else if (pl.type === "turn_aborted" && pl.reason) {
+        lastError = `回合中断：${pl.reason}`;
+      }
+    }
+  }
+
+  return {
+    creatorAccountId,
+    cwd,
+    userPrompts,
+    assistantMessages,
+    modifiedFiles: Array.from(modifiedFiles),
+    commandsRun,
+    lastError,
+    previewTimeline: previewTimeline.slice(-60),
+  };
+}
+
+/**
  * 从 ~/.codex/config.toml 中提取 Codex Desktop 记录的 CODEX_CLI_PATH。
  */
 function readCodexCliPathFromConfig(codexHome = resolveCodexHomeDir()) {
@@ -802,6 +1022,8 @@ export class CodexAcpBridge {
     this.rateLimitsTtlMs = options.rateLimitsTtlMs ?? 45_000;
     this.reconnectPromise = null;
     this._eventWriteTails = new Map();
+    this._rolloutMetaCache = null;
+    this._rolloutMetaScannedAt = 0;
   }
 
   /**
@@ -1083,6 +1305,9 @@ export class CodexAcpBridge {
           createdBy: session.createdBy,
           createdAt: session.createdAt,
           updatedAt: session.updatedAt,
+          accountId: session.accountId ?? null,
+          accountEmail: session.accountEmail ?? null,
+          rolloutPath: session.rolloutPath ?? null,
           currentModeId: session.modes?.currentModeId ?? null,
           currentModelId: session.models?.currentModelId ?? null,
           lastPromptPreview: session.lastPromptPreview ?? "",
@@ -1144,6 +1369,14 @@ export class CodexAcpBridge {
   _applyAuthStatus(rawStatus) {
     const normalized = normalizeAuthStatus(rawStatus);
     if (!normalized) return null;
+    const disk = this._readCurrentDiskAuthState();
+    if (disk?.accountId) {
+      normalized.accountId = disk.accountId;
+    } else if (normalized.type !== "unauthenticated") {
+      normalized.accountId = normalized.fingerprint;
+    } else {
+      normalized.accountId = null;
+    }
     if (this.lastAuthFingerprint !== null && normalized.fingerprint !== this.lastAuthFingerprint) {
       this._invalidateOptionsCache();
       this._invalidateRateLimitsCache();
@@ -1154,12 +1387,83 @@ export class CodexAcpBridge {
   }
 
   /**
+   * 获取当前激活 Codex 账号的稳定标识（优先使用 auth.json 的 account_id，测试或 API Key 场景回退认证指纹）。
+   */
+  getCurrentAccountId() {
+    const disk = this._readCurrentDiskAuthState();
+    if (disk?.accountId) return disk.accountId;
+    if (this.authStatus?.accountId) return this.authStatus.accountId;
+    if (this.authStatus?.fingerprint && this.authStatus.type !== "unauthenticated") {
+      return this.authStatus.fingerprint;
+    }
+    return null;
+  }
+
+  /**
+   * 判断指定会话是否属于与当前激活账号不同的其他账号。
+   */
+  _isSessionOtherAccount(sessionOrMeta, currentAccountId = this.getCurrentAccountId()) {
+    const sidAccount = sessionOrMeta?.accountId || null;
+    return Boolean(currentAccountId && sidAccount && sidAccount !== currentAccountId);
+  }
+
+  /**
+   * 查询指定 sessionId 对应的本地 Codex rollout 元数据（带短时缓存）。
+   */
+  _getRolloutMeta(sessionId, { forceScan = false } = {}) {
+    if (!sessionId) return null;
+    if (this.createStream && !this.codexHome) return null;
+    const now = Date.now();
+    if (
+      forceScan ||
+      !this._rolloutMetaCache ||
+      now - this._rolloutMetaScannedAt > 15_000 ||
+      !this._rolloutMetaCache.has(sessionId)
+    ) {
+      if (forceScan || !this._rolloutMetaCache || now - this._rolloutMetaScannedAt > 15_000) {
+        this._rolloutMetaCache = scanCodexRolloutMetaMap(this.codexHome || resolveCodexHomeDir());
+        this._rolloutMetaScannedAt = now;
+      }
+    }
+    return this._rolloutMetaCache.get(sessionId) || null;
+  }
+
+  /**
+   * 切号后若当前激活会话属于旧账号，自动切换至新账号最近会话或置空以便进入新账号草稿。
+   */
+  _reconcileActiveSessionForCurrentAccount() {
+    const currentAccountId = this.getCurrentAccountId();
+    if (!currentAccountId) return;
+    const currentActive = this.activeSessionId
+      ? this.sessions.get(this.activeSessionId) || this.persistedIndex.get(this.activeSessionId)
+      : null;
+    if (currentActive && !this._isSessionOtherAccount(currentActive, currentAccountId)) {
+      return;
+    }
+
+    const candidates = [];
+    for (const [id, item] of this.persistedIndex.entries()) {
+      if (!this._isSessionOtherAccount(item, currentAccountId)) {
+        candidates.push({ sessionId: id, updatedAt: item.updatedAt || 0 });
+      }
+    }
+    for (const [id, s] of this.sessions.entries()) {
+      if (!this._isSessionOtherAccount(s, currentAccountId)) {
+        candidates.push({ sessionId: id, updatedAt: s.updatedAt || 0 });
+      }
+    }
+    candidates.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    this.activeSessionId = candidates[0]?.sessionId || null;
+  }
+
+  /**
    * 获取当前 Codex 运行时元信息（账号、切号滞后标记、codex 二进制版本、额度摘要）。
    */
   getRuntimeMeta() {
     this.authStale = this._hasDiskAuthChanged();
     return {
       authStatus: this.authStatus ? structuredClone(this.authStatus) : null,
+      currentAccountId: this.getCurrentAccountId(),
       authStale: this.authStale,
       codexBinaryVersion: this.codexBinaryVersion,
       codexBinaryPath: this.codexBinaryPath,
@@ -1286,6 +1590,7 @@ export class CodexAcpBridge {
       if (refreshOptions) {
         await this.getRateLimits({ forceRefresh: true });
       }
+      this._reconcileActiveSessionForCurrentAccount();
       return {
         connected: Boolean(this.connection && !this.connection.signal.aborted),
         ...this.getRuntimeMeta(),
@@ -1435,8 +1740,25 @@ export class CodexAcpBridge {
     }
   }
 
-  _createSessionRecord({ sessionId, cwd, title, createdBy, modes, models, configOptions, worktree = null }) {
+  _createSessionRecord({
+    sessionId,
+    cwd,
+    title,
+    createdBy,
+    modes,
+    models,
+    configOptions,
+    worktree = null,
+    accountId,
+    accountEmail,
+    rolloutPath = null,
+    preserveActiveSession = false,
+  }) {
     const now = Date.now();
+    const resolvedAccountId =
+      accountId !== undefined ? accountId : this.getCurrentAccountId();
+    const resolvedAccountEmail =
+      accountEmail !== undefined ? accountEmail : (this.authStatus?.email ?? null);
     const record = {
       sessionId,
       title: title || `Codex (${path.basename(cwd || this.defaultCwd) || "workspace"})`,
@@ -1444,6 +1766,9 @@ export class CodexAcpBridge {
       createdBy: createdBy || "user",
       createdAt: now,
       updatedAt: now,
+      accountId: resolvedAccountId,
+      accountEmail: resolvedAccountEmail,
+      rolloutPath,
       live: true,
       status: "idle",
       modes: modes ? structuredClone(modes) : { currentModeId: null, availableModes: [] },
@@ -1463,7 +1788,9 @@ export class CodexAcpBridge {
       activeTurn: null,
     };
     this.sessions.set(sessionId, record);
-    this.activeSessionId = sessionId;
+    if (!preserveActiveSession) {
+      this.activeSessionId = sessionId;
+    }
     return record;
   }
 
@@ -1764,6 +2091,11 @@ export class CodexAcpBridge {
     if (!persisted) {
       throw new Error(`未找到会话: ${sessionId}`);
     }
+    if (this._isSessionOtherAccount(persisted)) {
+      throw new Error(
+        "该会话属于其他 Codex 账号，无法在当前账号下直接恢复；请交由 Antigravity 接力继续。",
+      );
+    }
     const cwd = persisted.cwd || this.defaultCwd;
     const hasTimeline = Boolean(existing && existing.timeline.length > 0);
     let resp;
@@ -1775,7 +2107,16 @@ export class CodexAcpBridge {
           cwd,
           title: persisted.title,
           createdBy: persisted.createdBy || "user",
+          worktree: persisted.worktree || null,
+          accountId: persisted.accountId ?? this.getCurrentAccountId(),
+          accountEmail: persisted.accountEmail ?? null,
+          rolloutPath: persisted.rolloutPath ?? null,
+          preserveActiveSession: true,
         });
+      if (!record.lastTurnId && persisted.lastTurnId) record.lastTurnId = persisted.lastTurnId;
+      if (!record.lastTurnSummary && persisted.lastTurnSummary) {
+        record.lastTurnSummary = structuredClone(persisted.lastTurnSummary);
+      }
       try {
         resp = await conn.agent.request(AGENT_METHODS.session_load, {
           sessionId,
@@ -1805,12 +2146,24 @@ export class CodexAcpBridge {
         mcpServers: [],
       });
     } catch {
-      resp = await conn.agent.request(AGENT_METHODS.session_load, {
-        sessionId,
-        cwd,
-        mcpServers: [],
-      });
+      // 回退到 session_load 时会重放历史 session/update，先暂存旧时间线避免重复追加
+      const prevTimeline = existing.timeline;
+      existing.timeline = [];
+      try {
+        resp = await conn.agent.request(AGENT_METHODS.session_load, {
+          sessionId,
+          cwd,
+          mcpServers: [],
+        });
+        if (existing.timeline.length === 0 && prevTimeline.length > 0) {
+          existing.timeline = prevTimeline;
+        }
+      } catch (loadErr) {
+        existing.timeline = prevTimeline;
+        throw loadErr;
+      }
     }
+    this._finalizeStreaming(existing);
     existing.live = true;
     if (resp?.modes) existing.modes = structuredClone(resp.modes);
     if (resp?.models) existing.models = structuredClone(resp.models);
@@ -1981,6 +2334,10 @@ export class CodexAcpBridge {
    */
   async listSessions({ includeRemote = false } = {}) {
     await this.loadPersistedIndex();
+    const currentAccountId = this.getCurrentAccountId();
+    const currentEmail = this.authStatus?.email ?? null;
+    let indexDirty = false;
+
     if (includeRemote) {
       try {
         const conn = await this.ensureConnected();
@@ -1997,10 +2354,18 @@ export class CodexAcpBridge {
               createdBy: "user",
               createdAt: Number.isFinite(ts) ? ts : 0,
               updatedAt: Number.isFinite(ts) ? ts : 0,
+              accountId: currentAccountId,
+              accountEmail: currentEmail,
             });
+            indexDirty = true;
           } else {
             if (!prev.title && item.title) prev.title = item.title;
             if (!prev.cwd && item.cwd) prev.cwd = item.cwd;
+            if (!prev.accountId && currentAccountId) {
+              prev.accountId = currentAccountId;
+              if (currentEmail) prev.accountEmail = currentEmail;
+              indexDirty = true;
+            }
             if (Number.isFinite(ts) && ts > (prev.updatedAt || 0)) prev.updatedAt = ts;
           }
         }
@@ -2008,9 +2373,36 @@ export class CodexAcpBridge {
         // 远端列表拉取失败时保留本地索引，不阻塞界面展示
       }
     }
+
+    // 对历史遗留未标记 accountId 的索引条目，尽量从本地 rollout session_meta 回填归属账号
+    for (const [id, item] of this.persistedIndex.entries()) {
+      if (!item.accountId || !item.rolloutPath) {
+        const meta = this._getRolloutMeta(id);
+        if (meta) {
+          if (!item.accountId && meta.creatorAccountId) {
+            item.accountId = meta.creatorAccountId;
+            indexDirty = true;
+          }
+          if (!item.rolloutPath && meta.rolloutPath) {
+            item.rolloutPath = meta.rolloutPath;
+            indexDirty = true;
+          }
+        }
+      }
+      const liveSession = this.sessions.get(id);
+      if (liveSession) {
+        if (!liveSession.accountId && item.accountId) liveSession.accountId = item.accountId;
+        if (!liveSession.rolloutPath && item.rolloutPath) liveSession.rolloutPath = item.rolloutPath;
+      }
+    }
+    if (indexDirty) {
+      await this.savePersistedIndex();
+    }
+
     const watchedSet = await this.getActiveWatchedSessionIds();
     const map = new Map();
     for (const [id, item] of this.persistedIndex.entries()) {
+      const accountId = item.accountId ?? null;
       map.set(id, {
         sessionId: id,
         title: item.title || id,
@@ -2018,6 +2410,9 @@ export class CodexAcpBridge {
         createdBy: item.createdBy || "user",
         createdAt: item.createdAt || 0,
         updatedAt: item.updatedAt || 0,
+        accountId,
+        accountEmail: item.accountEmail ?? null,
+        isOtherAccount: Boolean(currentAccountId && accountId && accountId !== currentAccountId),
         status: "idle",
         live: false,
         watchedByHost: watchedSet.has(id),
@@ -2030,6 +2425,7 @@ export class CodexAcpBridge {
       });
     }
     for (const [id, s] of this.sessions.entries()) {
+      const accountId = s.accountId ?? null;
       map.set(id, {
         sessionId: id,
         title: s.title,
@@ -2037,6 +2433,9 @@ export class CodexAcpBridge {
         createdBy: s.createdBy,
         createdAt: s.createdAt,
         updatedAt: s.updatedAt,
+        accountId,
+        accountEmail: s.accountEmail ?? null,
+        isOtherAccount: Boolean(currentAccountId && accountId && accountId !== currentAccountId),
         status: s.status,
         live: s.live,
         watchedByHost: watchedSet.has(id),
@@ -2050,8 +2449,19 @@ export class CodexAcpBridge {
     }
 
     const sessions = Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const currentAccountSessions = sessions.filter((s) => !s.isOtherAccount);
+    const otherAccountCount = sessions.length - currentAccountSessions.length;
+    this._reconcileActiveSessionForCurrentAccount();
+    const resolvedActive =
+      this.activeSessionId &&
+      !map.get(this.activeSessionId)?.isOtherAccount
+        ? this.activeSessionId
+        : (currentAccountSessions[0]?.sessionId || null);
+
     return {
-      activeSessionId: this.activeSessionId || sessions[0]?.sessionId || null,
+      activeSessionId: resolvedActive,
+      currentAccountId,
+      otherAccountCount,
       connected: Boolean(this.connection && !this.connection.signal.aborted),
       sessions,
       projectPrefs: structuredClone(this.projectPrefs),
@@ -2148,17 +2558,51 @@ export class CodexAcpBridge {
     if (!targetId) {
       return null;
     }
+    const currentAccountId = this.getCurrentAccountId();
     let session = this.sessions.get(targetId);
-    if (!session && hydrate && this.persistedIndex.has(targetId)) {
+    const persisted = this.persistedIndex.get(targetId);
+    const rolloutMeta = (!session?.accountId || !session?.rolloutPath) ? this._getRolloutMeta(targetId) : null;
+    const effectiveAccountId =
+      session?.accountId ?? persisted?.accountId ?? rolloutMeta?.creatorAccountId ?? null;
+    const effectiveRolloutPath =
+      session?.rolloutPath ?? persisted?.rolloutPath ?? rolloutMeta?.rolloutPath ?? null;
+    const isOtherAccount = Boolean(
+      currentAccountId && effectiveAccountId && effectiveAccountId !== currentAccountId,
+    );
+
+    if (!session && hydrate && persisted && !isOtherAccount) {
       try {
         session = await this.ensureLiveSession(targetId);
       } catch {
-        // 加载失败时退回展示元数据
+        // 加载失败时退回展示元数据与本地 rollout 预览
       }
     }
     if (!session) {
-      const persisted = this.persistedIndex.get(targetId);
       if (!persisted) return null;
+      const rolloutCtx = effectiveRolloutPath
+        ? extractRolloutHandoverContext(effectiveRolloutPath)
+        : null;
+      const previewTimeline = rolloutCtx?.previewTimeline?.slice(-maxTimelineItems) || [];
+      if (previewTimeline.length === 0 && persisted.lastPromptPreview) {
+        previewTimeline.push({
+          id: "persisted_prompt",
+          kind: "user",
+          author: persisted.createdBy || "user",
+          text: persisted.lastPromptPreview,
+          createdAt: persisted.createdAt || 0,
+          updatedAt: persisted.updatedAt || 0,
+        });
+      }
+      if (previewTimeline.length <= 1 && persisted.lastTurnSummary?.assistantText) {
+        previewTimeline.push({
+          id: "persisted_reply",
+          kind: "assistant",
+          text: persisted.lastTurnSummary.assistantText,
+          streaming: false,
+          createdAt: persisted.updatedAt || 0,
+          updatedAt: persisted.updatedAt || 0,
+        });
+      }
       return {
         sessionId: targetId,
         title: persisted.title || targetId,
@@ -2166,15 +2610,19 @@ export class CodexAcpBridge {
         createdBy: persisted.createdBy || "user",
         createdAt: persisted.createdAt || 0,
         updatedAt: persisted.updatedAt || 0,
+        accountId: effectiveAccountId,
+        accountEmail: persisted.accountEmail ?? null,
+        isOtherAccount,
+        rolloutPath: effectiveRolloutPath,
         live: false,
-        status: "idle",
+        status: rolloutCtx?.lastError ? "error" : "idle",
         modes: { currentModeId: persisted.currentModeId ?? null, availableModes: [] },
         models: { currentModelId: persisted.currentModelId ?? null, availableModels: [] },
         configOptions: [],
-        timeline: [],
+        timeline: previewTimeline,
         pendingPermissions: [],
         lastStopReason: null,
-        lastError: null,
+        lastError: rolloutCtx?.lastError || null,
         usage: null,
         worktree: persisted.worktree ? structuredClone(persisted.worktree) : null,
         lastTurnId: persisted.lastTurnId ?? null,
@@ -2182,12 +2630,25 @@ export class CodexAcpBridge {
       };
     }
 
-    const timeline =
+    let timeline =
       session.timeline.length > maxTimelineItems
         ? session.timeline.slice(-maxTimelineItems)
         : session.timeline;
+    let rolloutError = null;
+    if ((timeline.length === 0 || !session.lastError) && effectiveRolloutPath) {
+      const rolloutCtx = extractRolloutHandoverContext(effectiveRolloutPath);
+      if (timeline.length === 0 && rolloutCtx?.previewTimeline?.length) {
+        timeline = rolloutCtx.previewTimeline.slice(-maxTimelineItems);
+      }
+      if (!session.lastError && rolloutCtx?.lastError) {
+        rolloutError = rolloutCtx.lastError;
+      }
+    }
 
     const watchedSet = await this.getActiveWatchedSessionIds();
+    const effectiveError = session.lastError || rolloutError || null;
+    const effectiveStatus =
+      !session.live && session.status === "idle" && effectiveError ? "error" : session.status;
     return {
       sessionId: session.sessionId,
       title: session.title,
@@ -2195,9 +2656,13 @@ export class CodexAcpBridge {
       createdBy: session.createdBy,
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
+      accountId: effectiveAccountId,
+      accountEmail: session.accountEmail ?? persisted?.accountEmail ?? null,
+      isOtherAccount,
+      rolloutPath: effectiveRolloutPath,
       live: session.live,
       watchedByHost: watchedSet.has(session.sessionId),
-      status: session.status,
+      status: effectiveStatus,
       modes: structuredClone(session.modes),
       models: structuredClone(session.models),
       configOptions: structuredClone(session.configOptions),
@@ -2205,11 +2670,136 @@ export class CodexAcpBridge {
       timeline: structuredClone(timeline),
       pendingPermissions: structuredClone(session.pendingPermissions),
       lastStopReason: session.lastStopReason,
-      lastError: session.lastError,
+      lastError: effectiveError,
       usage: session.usage ? structuredClone(session.usage) : null,
       worktree: session.worktree ? structuredClone(session.worktree) : null,
       lastTurnId: session.lastTurnId ?? null,
       lastTurnSummary: session.lastTurnSummary ? structuredClone(session.lastTurnSummary) : null,
+    };
+  }
+
+  /**
+   * 从指定会话的内存时间线与本地 rollout 文件提取完整交接上下文，供 Antigravity 主导跨账号续跑或故障接力。
+   */
+  async prepareHandover({ sessionId } = {}) {
+    await this.loadPersistedIndex();
+    const targetId = sessionId || this.activeSessionId;
+    if (!targetId) {
+      throw new Error("未指定需要交接的会话 ID");
+    }
+    const snap = await this.getSessionSnapshot(targetId, { maxTimelineItems: 200, hydrate: false });
+    if (!snap) {
+      throw new Error(`未找到会话: ${targetId}`);
+    }
+
+    const rolloutPath = snap.rolloutPath || this._getRolloutMeta(targetId)?.rolloutPath || null;
+    const rolloutCtx = rolloutPath ? extractRolloutHandoverContext(rolloutPath) : null;
+
+    const timelineUsers = (snap.timeline || [])
+      .filter((i) => i.kind === "user" && typeof i.text === "string" && i.text.trim())
+      .map((i) => i.text.trim());
+    const timelineAssistants = (snap.timeline || [])
+      .filter((i) => i.kind === "assistant" && typeof i.text === "string" && i.text.trim())
+      .map((i) => i.text.trim());
+
+    const originalGoals =
+      rolloutCtx?.userPrompts?.length > 0
+        ? rolloutCtx.userPrompts
+        : timelineUsers.length > 0
+          ? timelineUsers
+          : snap.lastTurnSummary
+            ? []
+            : [];
+
+    const assistantUpdates =
+      rolloutCtx?.assistantMessages?.length > 0
+        ? rolloutCtx.assistantMessages
+        : timelineAssistants.length > 0
+          ? timelineAssistants
+          : snap.lastTurnSummary?.assistantText
+            ? [snap.lastTurnSummary.assistantText]
+            : [];
+
+    const modifiedFilesSet = new Set(snap.lastTurnSummary?.modifiedFiles || []);
+    for (const f of rolloutCtx?.modifiedFiles || []) modifiedFilesSet.add(f);
+    for (const item of snap.timeline || []) {
+      if (item.kind !== "tool_call") continue;
+      for (const c of item.content || []) {
+        if (c?.type === "diff" && c.path) modifiedFilesSet.add(c.path);
+      }
+      if (item.toolKind === "edit" || item.toolKind === "delete" || item.toolKind === "move") {
+        for (const loc of item.locations || []) {
+          if (loc?.path) modifiedFilesSet.add(loc.path);
+        }
+      }
+    }
+    const modifiedFiles = Array.from(modifiedFilesSet);
+    const commandCount =
+      rolloutCtx?.commandsRun?.length || snap.lastTurnSummary?.commandsRun?.length || 0;
+    const lastError = snap.lastError || rolloutCtx?.lastError || null;
+
+    const availableModels = extractConfigOptionValues(this.cachedConfigOptions, "model");
+    const prevModelId = snap.models?.currentModelId || null;
+    const modelStillSupported =
+      !prevModelId || availableModels.length === 0 || availableModels.includes(prevModelId);
+    const recommendedModelId = modelStillSupported
+      ? prevModelId
+      : (this.pluginSettings?.defaultModelId &&
+          availableModels.includes(this.pluginSettings.defaultModelId)
+          ? this.pluginSettings.defaultModelId
+          : availableModels[0] || null);
+
+    const recentProgress = assistantUpdates
+      .slice(-6)
+      .map((txt, idx) => `${idx + 1}. ${txt.slice(0, 600)}`)
+      .join("\n\n");
+
+    const lines = [
+      `[Codex 跨账号/断点接力交接包]`,
+      `- 原会话：${snap.title} (${snap.sessionId})`,
+      `- 工作区：${snap.cwd}`,
+      snap.worktree?.branch
+        ? `- 隔离 Worktree：${snap.worktree.branch}（${snap.worktree.worktreePath}）`
+        : null,
+      `- 原账号：${snap.accountEmail || snap.accountId || "未知"}${snap.isOtherAccount ? "（与当前账号不同）" : ""}`,
+      `- 当前活跃账号：${this.authStatus?.label || this.getCurrentAccountId() || "未知"}`,
+      prevModelId
+        ? `- 原模型：${prevModelId}${!modelStillSupported && recommendedModelId ? `（当前账号不可用，建议改用 ${recommendedModelId}）` : ""}`
+        : null,
+      lastError ? `- 中断/报错原因：${lastError}` : null,
+      originalGoals.length > 0
+        ? `\n### 原始任务目标\n${originalGoals.map((g, i) => `${i + 1}. ${g.slice(0, 1500)}`).join("\n\n")}`
+        : null,
+      recentProgress ? `\n### 近期执行进度与阶段结论\n${recentProgress}` : null,
+      modifiedFiles.length > 0
+        ? `\n### 涉及改动文件 (${modifiedFiles.length})\n${modifiedFiles.map((f) => `- ${f}`).join("\n")}`
+        : commandCount > 0
+          ? `\n### 执行记录\n共执行了 ${commandCount} 次命令。`
+          : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    return {
+      sessionId: snap.sessionId,
+      title: snap.title,
+      cwd: snap.cwd,
+      worktree: snap.worktree || null,
+      sourceAccountId: snap.accountId ?? null,
+      sourceAccountEmail: snap.accountEmail ?? null,
+      currentAccountId: this.getCurrentAccountId(),
+      currentAccountLabel: this.authStatus?.label ?? null,
+      isOtherAccount: snap.isOtherAccount,
+      previousModelId: prevModelId,
+      modelStillSupported,
+      recommendedModelId,
+      lastError,
+      originalGoals,
+      recentAssistantUpdates: assistantUpdates.slice(-6),
+      modifiedFiles,
+      commandCount,
+      rolloutPath,
+      handoverText: lines,
     };
   }
 
@@ -2222,6 +2812,8 @@ export class CodexAcpBridge {
     if (!hasText && cleanImages.length === 0) {
       throw new Error("prompt 或图片不能同时为空");
     }
+    await this.loadPersistedIndex();
+    await this._ensureFreshConnectionForAuthChange();
     const conn = await this.ensureConnected();
     const session = await this.ensureLiveSession(sessionId);
     this.activeSessionId = session.sessionId;

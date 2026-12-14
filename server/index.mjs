@@ -278,7 +278,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       const runtimeMeta = activeBridge.getRuntimeMeta();
       const lines = list.sessions.map(
         (s) =>
-          `- ${s.sessionId} | ${s.title} | 状态=${s.status} | 模式=${s.currentModeId || "-"} | 模型=${s.currentModelId || "-"} | 待审批=${s.pendingPermissionCount}`,
+          `- ${s.sessionId} | ${s.title}${s.isOtherAccount ? " [其他账号]" : ""} | 状态=${s.status} | 模式=${s.currentModeId || "-"} | 模型=${s.currentModelId || "-"} | 待审批=${s.pendingPermissionCount}`,
       );
       const runtimeInfo = [
         runtimeMeta.authStatus?.label ? `当前账号：${runtimeMeta.authStatus.label}` : null,
@@ -678,6 +678,23 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     },
   );
 
+  // 8.8 提取跨账号/断点续跑交接上下文（供 Antigravity 主导接力继续未完成任务）
+  server.registerTool(
+    "codex_prepare_handover",
+    {
+      title: "Prepare Codex Handover",
+      description:
+        "Extract original goal, recent progress, modified files, and interruption reason from a Codex session (including cross-account local rollout history) so Antigravity can orchestrate a seamless continuation under the active account.",
+      inputSchema: z.object({
+        sessionId: z.string().optional().describe("Target Codex session ID (defaults to active session)"),
+      }),
+    },
+    async ({ sessionId } = {}) => {
+      const handover = await activeBridge.prepareHandover({ sessionId });
+      return okResult(handover.handoverText, { handover });
+    },
+  );
+
   // 9. App 专用高频轮询与交互工具（仅 UI 可调用，不占用模型工具上下文）
   server.registerTool(
     "codex_app_snapshot",
@@ -808,7 +825,11 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         refreshOptions: true,
       });
       const list = await activeBridge.listSessions({ includeRemote: true });
-      const targetId = sessionId || list.activeSessionId;
+      const requested = sessionId
+        ? list.sessions.find((s) => s.sessionId === sessionId)
+        : null;
+      const targetId =
+        requested && !requested.isOtherAccount ? sessionId : list.activeSessionId;
       const session = targetId
         ? await activeBridge.getSessionSnapshot(targetId, {
             maxTimelineItems: 160,

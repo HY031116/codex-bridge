@@ -40,3 +40,10 @@ description: Use when collaborating with OpenAI Codex or when the user asks to o
 ### 5. 工作区对齐与结构化交接
 - 调用 `codex_open_panel`、`codex_start_session` 或 `codex_send_prompt` 时务必传入当前对话的工作区 `cwd`。
 - 向用户汇报结果时，优先提炼结论、改动文件与验证状态，并附上 `sessionId` 方便用户在侧边栏随时接管。
+
+### 6. 跨账号与断点接力（Antigravity 主管续跑）
+- **侧边栏默认随账号切换**：切换 Codex 账号并重连后，侧边栏默认仅展示当前账号的会话；开启「显示其他账号」可查看旧账号未完成任务，但**禁止在新账号下对旧账号 `sessionId` 直接续跑**（Codex 底层带有 `account_scoped` 绑定）。
+- **由 Antigravity 主管接力**：当收到 `[Codex 跨账号接力请求]` 或原 Codex 任务因额度耗尽（`usage limit`）/切号中断时：
+  1. 调用 `codex_prepare_handover({ sessionId })` 从原会话时间线与本地 rollout 文件提取**原始任务目标、已完成进度、改动文件、worktree 与中断原因**；
+  2. 核对当前工作区或 git 状态，避免重复执行已完成步骤；
+  3. 在当前新账号下调用 `codex_start_session`（沿用原 `cwd` 或 worktree 路径，并选用新账号支持的有效模型）+ `codex_send_prompt` 下发精炼的续跑任务书，并挂起 `wait-turn.mjs` 后台监听。
