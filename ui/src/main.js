@@ -264,6 +264,8 @@ const state = {
   openDetailKeys: new Set(),
   closedDefaultDetailKeys: new Set(),
   pendingImages: [],
+  imageDataCache: new Map(),
+  pendingImageRequests: new Map(),
   hasUnreadBelow: false,
   toastTimer: null,
   swarms: [],
@@ -313,9 +315,213 @@ function escapeHtml(text) {
     .replace(/"/g, "&quot;");
 }
 
+function isImageFilePathUi(target) {
+  const clean = String(target || "").split(/[?#]/)[0].trim().toLowerCase();
+  return /\.(png|jpe?g|webp|gif|bmp|svg)$/.test(clean);
+}
+
+function getImageCacheKey(img) {
+  if (!img || typeof img !== "object") return "";
+  if (img.imageId) return `id:${img.imageId}`;
+  if (img.path) return `path:${img.path}`;
+  if (img.uri) return `uri:${img.uri}`;
+  return "";
+}
+
+function renderImageCardHtml(img, { compact = false } = {}) {
+  const key = getImageCacheKey(img);
+  const directSrc =
+    typeof img?.dataUrl === "string" && /^data:image\//i.test(img.dataUrl)
+      ? img.dataUrl
+      : typeof img?.uri === "string" && (/^data:image\//i.test(img.uri) || /^https?:\/\//i.test(img.uri))
+        ? img.uri
+        : "";
+  const cached = !directSrc && key ? state.imageDataCache.get(key) : null;
+  const resolvedSrc = directSrc || (cached?.status === "ready" ? cached.dataUrl : "");
+  const resolvedPath = img?.path || cached?.path || "";
+  const displayName = img?.name || (resolvedPath ? folderBaseName(resolvedPath) : "生成图片");
+
+  let frameBody = "";
+  if (resolvedSrc) {
+    frameBody = `<img class="gen-img-thumb" src="${escapeHtml(resolvedSrc)}" alt="${escapeHtml(displayName)}" title="点击放大查看 · ${escapeHtml(resolvedPath || displayName)}" />`;
+  } else if (cached?.status === "error") {
+    frameBody = `<div class="gen-img-placeholder">图片加载失败<br/><button type="button" class="mini-btn" data-retry-image-key="${escapeHtml(key)}" data-image-id="${escapeHtml(img?.imageId || "")}" data-image-path="${escapeHtml(img?.path || img?.uri || "")}" style="margin-top:4px">重试加载</button></div>`;
+  } else {
+    frameBody = `<div class="gen-img-placeholder" data-lazy-image-key="${escapeHtml(key)}" data-image-id="${escapeHtml(img?.imageId || "")}" data-image-path="${escapeHtml(img?.path || img?.uri || "")}">正在加载图片…</div>`;
+  }
+
+  const actionsHtml = [];
+  if (resolvedPath) {
+    const copyPathId = registerCopyText(resolvedPath);
+    actionsHtml.push(`<button type="button" class="mini-btn" data-copy-id="${copyPathId}" title="复制图片路径">复制路径</button>`);
+    if (state.canMessageHost) {
+      actionsHtml.push(`<button type="button" class="mini-btn" data-open-file="${escapeHtml(resolvedPath)}" title="在编辑器中打开图片">打开</button>`);
+    }
+  }
+  const promptHtml =
+    !compact && img?.revisedPrompt
+      ? `<div class="gen-img-prompt" title="${escapeHtml(img.revisedPrompt)}">${escapeHtml(img.revisedPrompt)}</div>`
+      : "";
+
+  return `
+    <div class="gen-img-card">
+      <div class="gen-img-frame">${frameBody}</div>
+      <div class="gen-img-meta">
+        <span class="gen-img-name" title="${escapeHtml(resolvedPath || displayName)}">${escapeHtml(displayName)}</span>
+        ${actionsHtml.length ? `<span class="gen-img-actions">${actionsHtml.join("")}</span>` : ""}
+      </div>
+      ${promptHtml}
+    </div>
+  `;
+}
+
+function renderGeneratedImagesCardHtml(images, title = "生成图片") {
+  if (!Array.isArray(images) || images.length === 0) return "";
+  return `
+    <div class="generated-images-card">
+      <div class="generated-images-head">
+        <span>${escapeHtml(title)} (${images.length})</span>
+      </div>
+      <div class="generated-images-grid">
+        ${images.map((img) => renderImageCardHtml(img)).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function updateLazyImageNodes(key, result) {
+  const nodes = el.timeline?.querySelectorAll(`[data-lazy-image-key]`) || [];
+  for (const node of nodes) {
+    if (node.getAttribute("data-lazy-image-key") !== key) continue;
+    const isInline = node.hasAttribute("data-inline-md-img");
+    if (result?.status === "ready" && result.dataUrl) {
+      const alt = node.getAttribute("data-image-alt") || result.name || "image";
+      const img = document.createElement("img");
+      img.className = isInline ? "md-inline-img" : "gen-img-thumb";
+      img.src = result.dataUrl;
+      img.alt = alt;
+      img.title = `点击放大查看 · ${result.path || alt}`;
+      node.replaceWith(img);
+    } else if (result?.status === "error") {
+      if (isInline) {
+        node.textContent = `图片无法预览（${result.name || "文件不存在或无权限"}）`;
+      } else {
+        const imgId = node.getAttribute("data-image-id") || "";
+        const imgPath = node.getAttribute("data-image-path") || "";
+        node.innerHTML = "";
+        const msg = document.createTextNode("图片加载失败");
+        const br = document.createElement("br");
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "mini-btn";
+        retry.style.marginTop = "4px";
+        retry.setAttribute("data-retry-image-key", key);
+        retry.setAttribute("data-image-id", imgId);
+        retry.setAttribute("data-image-path", imgPath);
+        retry.textContent = "重试加载";
+        node.append(msg, br, retry);
+      }
+    }
+  }
+}
+
+async function requestImagePreview({ key, imageId, path: imgPath }) {
+  if (!key) return;
+  const cached = state.imageDataCache.get(key);
+  if (cached?.status === "ready" || state.pendingImageRequests.has(key)) return;
+  if (state.imageDataCache.size >= 80) {
+    const oldest = state.imageDataCache.keys().next().value;
+    if (oldest !== undefined) state.imageDataCache.delete(oldest);
+  }
+  state.imageDataCache.set(key, { status: "loading" });
+  const req = (async () => {
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_read_image",
+        arguments: {
+          sessionId: state.activeSessionId || undefined,
+          imageId: imageId || undefined,
+          path: imgPath || undefined,
+        },
+      });
+      const image = res?.structuredContent?.image;
+      if (!image?.dataUrl) throw new Error("未返回图片数据");
+      const entry = {
+        status: "ready",
+        dataUrl: image.dataUrl,
+        mimeType: image.mimeType || "image/png",
+        path: image.path || imgPath || "",
+        name: image.name || "",
+      };
+      state.imageDataCache.set(key, entry);
+      updateLazyImageNodes(key, entry);
+    } catch (err) {
+      const entry = {
+        status: "error",
+        name: imgPath ? folderBaseName(imgPath) : "",
+        error: err?.message || String(err),
+      };
+      state.imageDataCache.set(key, entry);
+      updateLazyImageNodes(key, entry);
+    } finally {
+      state.pendingImageRequests.delete(key);
+    }
+  })();
+  state.pendingImageRequests.set(key, req);
+  await req;
+}
+
+function hydrateVisibleLazyImages() {
+  const nodes = el.timeline?.querySelectorAll("[data-lazy-image-key]") || [];
+  const seen = new Set();
+  for (const node of nodes) {
+    const key = node.getAttribute("data-lazy-image-key") || "";
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const cached = state.imageDataCache.get(key);
+    if (cached?.status === "ready") {
+      updateLazyImageNodes(key, cached);
+      continue;
+    }
+    if (cached?.status === "error" || cached?.status === "loading") continue;
+    void requestImagePreview({
+      key,
+      imageId: node.getAttribute("data-image-id") || "",
+      path: node.getAttribute("data-image-path") || "",
+    });
+  }
+}
+
 function formatInlineMarkdown(raw) {
   const codeTokens = [];
-  const withPlaceholders = escapeHtml(raw).replace(/`([^`]+)`/g, (_, code) => {
+  const rawSrc = String(raw ?? "");
+  const protectedImgs = rawSrc.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (full, alt, target) => {
+    const src = String(target || "").trim().replace(/^<(.*)>$/, "$1");
+    if (/^(https?:\/\/|data:image\/)/i.test(src)) {
+      const idx = codeTokens.length;
+      codeTokens.push(
+        `<img class="md-inline-img" src="${escapeHtml(src)}" alt="${escapeHtml(alt || "image")}" title="${escapeHtml(alt || "点击放大查看")}" />`,
+      );
+      return `\u0000CODE_${idx}\u0000`;
+    }
+    if (isImageFilePathUi(src) || src.startsWith("file://")) {
+      const key = `path:${src}`;
+      const cached = state.imageDataCache.get(key);
+      const idx = codeTokens.length;
+      if (cached?.status === "ready" && cached.dataUrl) {
+        codeTokens.push(
+          `<img class="md-inline-img" src="${escapeHtml(cached.dataUrl)}" alt="${escapeHtml(alt || "image")}" title="${escapeHtml(cached.path || alt || "点击放大查看")}" />`,
+        );
+      } else {
+        codeTokens.push(
+          `<span class="gen-img-placeholder" data-inline-md-img="1" data-lazy-image-key="${escapeHtml(key)}" data-image-path="${escapeHtml(src)}" data-image-alt="${escapeHtml(alt || folderBaseName(src))}" style="display:inline-block;padding:8px 10px;border:1px dashed var(--border-1);border-radius:8px;margin:4px 0">正在加载图片 ${escapeHtml(alt || folderBaseName(src))}…</span>`,
+        );
+      }
+      return `\u0000CODE_${idx}\u0000`;
+    }
+    return full;
+  });
+  const withPlaceholders = escapeHtml(protectedImgs).replace(/`([^`]+)`/g, (_, code) => {
     const idx = codeTokens.length;
     codeTokens.push(`<code>${code}</code>`);
     return `\u0000CODE_${idx}\u0000`;
@@ -1532,6 +1738,52 @@ function collectTurnModifiedFiles(items, beforeIdx) {
   return Array.from(files);
 }
 
+function isReadOnlyViewImageToolUi(item) {
+  if (!item) return false;
+  if (item.toolKind === "read") return true;
+  return /^view\s+image\b/i.test(String(item.title || "").trim());
+}
+
+function dedupeImageEntries(list) {
+  const out = [];
+  const seen = new Set();
+  for (const img of list) {
+    if (!img || typeof img !== "object") continue;
+    const key = getImageCacheKey(img) || img.name;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(img);
+  }
+  return out;
+}
+
+function collectGroupGeneratedImages(groupItems) {
+  const imgs = [];
+  for (const item of groupItems) {
+    if (item?.kind !== "tool_call" || item.status === "failed" || isReadOnlyViewImageToolUi(item)) continue;
+    for (const c of item.content || []) {
+      if (c?.type === "image") imgs.push(c);
+    }
+  }
+  return dedupeImageEntries(imgs);
+}
+
+function collectTurnGeneratedImages(items, beforeIdx, directImages = []) {
+  const imgs = [];
+  for (let i = beforeIdx - 1; i >= 0; i--) {
+    const prev = items[i];
+    if (!prev || prev.kind === "user" || prev.kind === "assistant") break;
+    if (prev.kind !== "tool_call" || prev.status === "failed" || isReadOnlyViewImageToolUi(prev)) continue;
+    for (const c of prev.content || []) {
+      if (c?.type === "image") imgs.push(c);
+    }
+  }
+  if (Array.isArray(directImages)) {
+    imgs.push(...directImages);
+  }
+  return dedupeImageEntries(imgs);
+}
+
 function renderSingleActivityItem(item, chevronSvg) {
   if (item.kind === "thought") {
     const key = `thought:${item.id}`;
@@ -1589,6 +1841,7 @@ function renderSingleActivityItem(item, chevronSvg) {
   for (const c of item.content || []) {
     if (c.type === "diff") parts.push(renderDiffText(c));
     else if (c.type === "text") parts.push(escapeHtml(trimToolText(c.text)));
+    else if (c.type === "image") parts.push(renderImageCardHtml(c, { compact: true }));
     else parts.push(escapeHtml(trimToolText(JSON.stringify(c))));
   }
   const kindTag = TOOL_KIND_LABELS[item.toolKind] || "";
@@ -1732,6 +1985,7 @@ function renderTimeline() {
       i.status,
       i.text?.length || 0,
       i.content?.length || 0,
+      Array.isArray(i.content) ? i.content.filter((c) => c?.type === "image").map((c) => c.imageId || c.path || "").join(",") : "",
       i.entries?.length || 0,
       i.images?.length || 0,
     ]),
@@ -1791,6 +2045,14 @@ function renderTimeline() {
           </details>
         `);
       }
+      // 若工具组内生成了图片且后面尚未紧跟同回合助手回复，则直接在对话流内展开预览卡片
+      const nextItem = timelineItems[i + 1];
+      if (!nextItem || nextItem.kind !== "assistant") {
+        const groupImages = collectGroupGeneratedImages(group);
+        if (groupImages.length > 0) {
+          renderedChunks.push(renderGeneratedImagesCardHtml(groupImages));
+        }
+      }
       continue;
     }
 
@@ -1821,6 +2083,9 @@ function renderTimeline() {
     if (item.kind === "assistant") {
       const copyId = registerCopyText(item.text);
       const modifiedFiles = collectTurnModifiedFiles(timelineItems, i);
+      const generatedImages = collectTurnGeneratedImages(timelineItems, i, item.images || []);
+      const generatedImagesHtml =
+        generatedImages.length > 0 ? renderGeneratedImagesCardHtml(generatedImages) : "";
       const filesCardHtml =
         !item.streaming && modifiedFiles.length > 0
           ? `<div class="turn-files-card"><span class="turn-files-label">本轮改动 (${modifiedFiles.length})</span>${modifiedFiles
@@ -1830,9 +2095,13 @@ function renderTimeline() {
               )
               .join("")}</div>`
           : "";
+      const bodyHtml = item.text
+        ? `<div class="assistant-body">${renderMarkdownLite(item.text)}</div>`
+        : "";
       renderedChunks.push(`
         <div class="assistant-turn">
-          <div class="assistant-body">${renderMarkdownLite(item.text)}</div>
+          ${bodyHtml}
+          ${generatedImagesHtml}
           ${filesCardHtml}
           <div class="turn-actions">
             <button type="button" class="mini-icon-btn" data-copy-id="${copyId}" title="复制">${copySvg}</button>
@@ -1911,6 +2180,7 @@ function renderTimeline() {
     : "";
 
   el.timeline.innerHTML = html + errorHtml + liveHtml;
+  hydrateVisibleLazyImages();
   if (nearBottom || switchedSession) {
     el.timelineScroll.scrollTop = el.timelineScroll.scrollHeight;
     state.hasUnreadBelow = false;
@@ -4628,12 +4898,26 @@ el.timeline.onclick = async (e) => {
     return;
   }
 
-  const imgThumb = e.target.closest(".user-img-thumb");
+  const imgThumb = e.target.closest(".user-img-thumb, .gen-img-thumb, .md-inline-img");
   if (imgThumb && el.imageLightboxModal && el.lightboxImg) {
     const src = imgThumb.getAttribute("src");
     if (src) {
       el.lightboxImg.src = src;
       el.imageLightboxModal.classList.add("open");
+    }
+    return;
+  }
+
+  const retryImgBtn = e.target.closest("[data-retry-image-key]");
+  if (retryImgBtn) {
+    const key = retryImgBtn.getAttribute("data-retry-image-key") || "";
+    if (key) {
+      state.imageDataCache.delete(key);
+      void requestImagePreview({
+        key,
+        imageId: retryImgBtn.getAttribute("data-image-id") || "",
+        path: retryImgBtn.getAttribute("data-image-path") || "",
+      });
     }
     return;
   }

@@ -10,7 +10,7 @@ import {
   PROTOCOL_VERSION,
   agent as createAcpAgent,
 } from "@agentclientprotocol/sdk";
-import { CodexAcpBridge } from "../server/acp-client.mjs";
+import { CodexAcpBridge, buildTurnSummary } from "../server/acp-client.mjs";
 
 /**
  * 构建基于内存双向流（MessageChannel/TransformStream）的 mock ACP Agent。
@@ -1247,4 +1247,126 @@ test("协作成员审批期间保持槽位并在批准后回到等待", async t 
   await bridge.respondPermission({permissionId:session.pendingPermissions[0].permissionId,optionId:"allow_once"});
   await promise;
   assert.equal((await m.get(swarmId)).workers[0].state,"waiting");
+});
+
+test("CodexAcpBridge 支持生图工具与流式图片落盘、裁剪 rawOutput、回传摘要及安全按需读图", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-img-gen-"));
+  const dataDir = path.join(root, "data");
+  const cwd = path.join(root, "repo");
+  const outsideFile = path.join(root, "outside-secret.png");
+  const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".repeat(32);
+  const tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  await fs.mkdir(cwd, { recursive: true });
+  await fs.writeFile(outsideFile, Buffer.from(tinyPngBase64, "base64"));
+  await fs.writeFile(path.join(cwd, "local-diagram.png"), Buffer.from(tinyPngBase64, "base64"));
+
+  const harness = createInMemoryAcpHarness();
+  const bridge = new CodexAcpBridge({
+    dataDir,
+    defaultCwd: cwd,
+    createStream: harness.createStream,
+  });
+  t.after(async () => {
+    await bridge.close();
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  const { sessionId } = await bridge.startSession({ cwd, title: "生图测试" });
+  const session = bridge.sessions.get(sessionId);
+  session.activeTurn = { turnId: "turn_gen_1", startedAt: Date.now(), turnStartIndex: session.timeline.length };
+
+  // 1. 模拟 codex-acp ImageGenerationReporter 发送的 tool_call 与 completed update
+  bridge._handleSessionUpdate({
+    sessionId,
+    update: {
+      sessionUpdate: "tool_call",
+      toolCallId: "img_call_1",
+      kind: "other",
+      title: "Image generation",
+      status: "in_progress",
+      rawInput: { id: "img_call_1" },
+    },
+  });
+  bridge._handleSessionUpdate({
+    sessionId,
+    update: {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "img_call_1",
+      status: "completed",
+      content: [
+        { type: "content", content: { type: "text", text: "Revised prompt: cyberpunk cat in neon rain" } },
+        { type: "content", content: { type: "image", data: pngBase64, mimeType: "image/png" } },
+      ],
+      rawOutput: {
+        status: "completed",
+        revisedPrompt: "cyberpunk cat in neon rain",
+        result: pngBase64,
+      },
+    },
+  });
+  const afterFirstUpdate = session.timeline.find((i) => i.toolCallId === "img_call_1");
+  assert.match(String(afterFirstUpdate.rawOutput?.result || ""), /image base64 omitted/);
+
+  // 二次空内容更新应幂等保留，不丢失或重复生成文件
+  bridge._handleSessionUpdate({
+    sessionId,
+    update: {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "img_call_1",
+      status: "completed",
+      rawOutput: { status: "completed", revisedPrompt: "cyberpunk cat in neon rain" },
+    },
+  });
+
+  // 2. 模拟只读 view_image 工具（不应混入本轮生成图产物）
+  bridge._handleSessionUpdate({
+    sessionId,
+    update: {
+      sessionUpdate: "tool_call",
+      toolCallId: "view_call_1",
+      kind: "read",
+      title: "View Image local-diagram.png",
+      status: "completed",
+      content: [{ type: "content", content: { type: "resource_link", name: "local-diagram.png", uri: "local-diagram.png" } }],
+    },
+  });
+
+  // 3. 模拟 agent_message_chunk 直接输出文本 + 图片块
+  bridge._handleSessionUpdate({
+    sessionId,
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已为您生成配图：" } },
+  });
+  bridge._handleSessionUpdate({
+    sessionId,
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "image", data: tinyPngBase64, mimeType: "image/png" } },
+  });
+
+  const summary = buildTurnSummary(session, 0, "turn_gen_1");
+  session.lastTurnId = "turn_gen_1";
+  session.lastTurnSummary = summary;
+  session.activeTurn = null;
+
+  assert.equal(summary.generatedImages.length, 2);
+  assert.equal(summary.generatedImages[0].revisedPrompt, "cyberpunk cat in neon rain");
+  assert.ok(summary.generatedImages[0].path);
+  const diskStat = await fs.stat(summary.generatedImages[0].path);
+  assert.ok(diskStat.size > 0);
+  assert.doesNotMatch(JSON.stringify(session.timeline), new RegExp(pngBase64.slice(0, 120)));
+
+  const toolItem = session.timeline.find((i) => i.toolCallId === "img_call_1");
+  const imgContent = toolItem.content.find((c) => c.type === "image");
+  assert.ok(imgContent.imageId);
+  assert.equal(imgContent.path, summary.generatedImages[0].path);
+
+  // 4. 校验安全按需读取：允许 imageId、工作区相对图片路径；拒绝工作区外越权读取
+  const byId = await bridge.readSessionImage({ sessionId, imageId: imgContent.imageId });
+  assert.ok(byId.dataUrl.startsWith("data:image/png;base64,"));
+
+  const byRel = await bridge.readSessionImage({ sessionId, path: "./local-diagram.png" });
+  assert.equal(byRel.dataUrl, `data:image/png;base64,${tinyPngBase64}`);
+
+  await assert.rejects(
+    bridge.readSessionImage({ sessionId, path: outsideFile }),
+    /无权读取/,
+  );
 });

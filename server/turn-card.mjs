@@ -23,9 +23,15 @@ export function turnCard(summary = {}, error = "", stopReason = "") {
   const facts = lines.slice(-100).flatMap((line) => line.split(/(?<=[。！？；])/)).map(clean).filter(Boolean);
   const last = (re) => clean(facts.findLast((line) => re.test(line)));
   const files = summary?.modifiedFiles || [];
+  const images = summary?.generatedImages || [];
+  const changesSummary = files.length
+    ? files.length + " 个文件 " + files.slice(0, 3).join(", ")
+    : images.length
+      ? "生成 " + images.length + " 张图片 " + images.slice(0, 2).map((img) => img.path || img.name || "image").join(", ")
+      : "未记录文件变更";
   const card = fields.every((k) => parsed[k]) ? parsed : {
     RESULT: last(/^(?:结论|结果|总结|最终|已完成|修复完成|result|done|blocked)/i) || lines.at(-1) || "暂无结论",
-    CHANGES: files.length ? files.length + " 个文件 " + files.slice(0, 3).join(", ") : "未记录文件变更",
+    CHANGES: changesSummary,
     VERIFY: last(/^(?!下一步|建议|风险|next|risk).*(验证|验收|测试|构建|编译|通过|test|build|verif)/i) || "未提供验证证据",
     RISKS: last(/风险|限制|未验证|未运行|未完成|未通过|阻塞|失败|异常|risk|fail|block|error/i) || "未说明",
     NEXT: last(/下一步|建议|待办|请继续|next/i) || "按需核验",
@@ -65,6 +71,13 @@ export function sessionView(snap, { view = "card", turnId, afterEventSeq, maxTim
       ...(i.content || []).filter((c) => c.type === "diff").map((c) => c.path),
       ...(["edit", "move", "delete"].includes(i.toolKind) ? (i.locations || []).map((l) => l.path) : []),
     ]).filter(Boolean))],
+    generatedImages: selected.flatMap((i) => {
+      if (i.kind === "assistant" && Array.isArray(i.images)) return i.images;
+      if (i.kind === "tool_call" && i.status !== "failed" && i.toolKind !== "read" && !/^view\s+image\b/i.test(String(i.title || "").trim())) {
+        return (i.content || []).filter((c) => c?.type === "image");
+      }
+      return [];
+    }),
   };
   const card = turnCard(summary, current && snap.lastError, current && snap.lastStopReason);
   const result = { ...base };
@@ -99,11 +112,21 @@ export function sessionView(snap, { view = "card", turnId, afterEventSeq, maxTim
     addList("pendingPermissions", current ? snap.pendingPermissions : []);
   } else if (view === "files") {
     addList("modifiedFiles", summary.modifiedFiles || []);
+    if (Array.isArray(summary.generatedImages) && summary.generatedImages.length > 0) {
+      addList("generatedImages", summary.generatedImages);
+    }
   } else if (view === "verification") {
     result.verification = card.VERIFY;
     result.risks = card.RISKS;
   } else if (view === "final") {
     const final = selected.findLast((i) => i.kind === "assistant")?.text || summary.assistantText || "";
+    if (Array.isArray(summary.generatedImages) && summary.generatedImages.length > 0) {
+      result.generatedImages = summary.generatedImages.slice(0, 8).map((img) => ({
+        name: img.name,
+        path: img.path || img.uri || "",
+        mimeType: img.mimeType,
+      }));
+    }
     // 转义换行、引号等也占用 JSON 预算，收缩内容时保留最终结论。
     let size = Math.min(final.length, budget());
     result.assistantText = clip(final, size, true);

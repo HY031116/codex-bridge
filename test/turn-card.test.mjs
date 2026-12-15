@@ -61,3 +61,29 @@ test("精简交接仅保留当前任务及已送达修订", () => {
   assert.match(h.handoverText, /新目标.*仅模块A[\s\S]*delivered[\s\S]*测试通过[\s\S]*额度耗尽/);
   assert.doesNotMatch(JSON.stringify(h), /历史任务|failed|pending|private|secret/);
 });
+
+test("生图产物正确反映在交接卡 CHANGES 与 files/final 按需视图", () => {
+  const snap = {
+    sessionId: "img-s",
+    lastTurnId: "t1",
+    eventSeq: 3,
+    status: "idle",
+    effectiveMode: "agent",
+    timeline: [
+      {
+        kind: "tool_call",
+        turnId: "t1",
+        eventSeq: 1,
+        title: "Image generation",
+        status: "completed",
+        content: [{ type: "image", name: "hero.png", path: "D:/tmp/hero.png", mimeType: "image/png" }],
+      },
+      { kind: "assistant", turnId: "t1", eventSeq: 2, text: "已生成海报。" },
+    ],
+    pendingPermissions: [],
+  };
+  const cardRes = sessionView(snap, { view: "card" });
+  assert.match(cardRes.card.CHANGES, /生成 1 张图片/);
+  assert.equal(sessionView(snap, { view: "files" }).generatedImages[0].path, "D:/tmp/hero.png");
+  assert.equal(sessionView(snap, { view: "final" }).generatedImages[0].name, "hero.png");
+});

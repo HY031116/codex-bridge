@@ -541,7 +541,10 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       const session = sessionView(snapshot, args);
       // 文本客户端也能读取精简查询结果，完整快照仍只在结构化字段中返回。
       const detail = session.verification ? [session.verification, session.risks].join("\n")
-        : session.modifiedFiles?.join("\n") || session.pendingPermissions?.map((p) => p.permissionId).join(", ");
+        : [
+            ...(session.modifiedFiles || []),
+            ...(session.generatedImages || []).map((i) => i.path || i.name).filter(Boolean),
+          ].join("\n") || session.pendingPermissions?.map((p) => p.permissionId).join(", ");
       const text = session.card ? cardText(session.card) : session.assistantText || detail ||
         (session.unchanged ? "无新增事件" : "会话 " + session.sessionId + " · " + session.status + " · " + args.view);
       return okResult(clip(text, args.maxChars ?? 600, true), { session });
@@ -1028,6 +1031,29 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         author: "user",
       });
       return okResult("ok", res);
+    },
+  );
+
+  server.registerTool(
+    "codex_app_read_image",
+    {
+      title: "Read Session Image",
+      description: "Safely load a generated or workspace image preview for the Codex UI.",
+      inputSchema: z.object({
+        sessionId: z.string().optional(),
+        imageId: z.string().optional(),
+        path: z.string().optional(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ sessionId, imageId, path: imgPath }) => {
+      const ws = await resolveWorkspaceContext();
+      const image = await activeBridge.readSessionImage({
+        sessionId: sessionId || activeBridge.activeSessionId,
+        imageId,
+        path: imgPath,
+      });
+      return okResult("ok", { ...ws, image });
     },
   );
 

@@ -6,6 +6,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import {
   AGENT_METHODS,
   CLIENT_METHODS,
@@ -70,6 +71,93 @@ function buildPromptBlocks(prompt, images = []) {
     blocks.push({ type: "image", data: img.data, mimeType: img.mimeType });
   }
   return blocks;
+}
+
+const IMAGE_EXT_BY_MIME = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/bmp": "bmp",
+  "image/svg+xml": "svg",
+};
+
+const IMAGE_MIME_BY_EXT = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+};
+
+function guessImageMimeType(target, fallback = "image/png") {
+  const clean = String(target || "").split(/[?#]/)[0].trim().toLowerCase();
+  const ext = path.extname(clean);
+  return IMAGE_MIME_BY_EXT[ext] || fallback;
+}
+
+function isImageFilePath(target) {
+  const clean = String(target || "").split(/[?#]/)[0].trim().toLowerCase();
+  return Boolean(IMAGE_MIME_BY_EXT[path.extname(clean)]);
+}
+
+function uriToLocalPath(uri) {
+  if (typeof uri !== "string") return "";
+  const trimmed = uri.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("file://")) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return trimmed.replace(/^file:\/\/\/?/, "");
+    }
+  }
+  if (/^https?:\/\//i.test(trimmed) || /^data:/i.test(trimmed)) return "";
+  return trimmed;
+}
+
+function isSubPathOf(targetPath, rootPath) {
+  if (!targetPath || !rootPath) return false;
+  const rel = path.relative(path.resolve(rootPath), path.resolve(targetPath));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isReadOnlyViewImageTool(item) {
+  if (!item) return false;
+  if (item.toolKind === "read") return true;
+  return /^view\s+image\b/i.test(String(item.title || "").trim());
+}
+
+/**
+ * 裁剪工具原始输出中过大的 base64 图片负载，防止事件与快照膨胀。
+ */
+function sanitizeToolRawOutput(rawOutput, hasExtractedImage = false) {
+  if (!rawOutput || typeof rawOutput !== "object" || Array.isArray(rawOutput)) {
+    if (typeof rawOutput === "string" && rawOutput.length > 16000) {
+      return `${rawOutput.slice(0, 4000)}... [truncated]`;
+    }
+    return rawOutput ?? null;
+  }
+  const cloned = { ...rawOutput };
+  if (
+    typeof cloned.result === "string" &&
+    cloned.result.length > 1024 &&
+    (hasExtractedImage || /^[A-Za-z0-9+/=\r\n]+$/.test(cloned.result.slice(0, 256)))
+  ) {
+    cloned.result = `[image base64 omitted; ${cloned.result.length} chars]`;
+  }
+  if (Array.isArray(cloned.content)) {
+    cloned.content = cloned.content.map((entry) => {
+      if (entry && entry.type === "image" && typeof entry.data === "string" && entry.data.length > 512) {
+        return { ...entry, data: `[omitted ${entry.data.length} chars]` };
+      }
+      return entry;
+    });
+  }
+  return cloned;
 }
 
 /**
@@ -359,6 +447,35 @@ export function extractRolloutHandoverContext(rolloutPath) {
         } catch {
           // 忽略非 JSON 工具参数
         }
+      } else if (pl.type === "image_generation_call") {
+        // 兼容 Responses API 原生生图记录：提取保存路径与修订提示词到轻量预览时间线
+        const savedPath = typeof pl.saved_path === "string" ? pl.saved_path.trim() : "";
+        const revisedPrompt = typeof pl.revised_prompt === "string" ? pl.revised_prompt.trim() : "";
+        const imgName = savedPath ? path.basename(savedPath) : "generated_image.png";
+        const content = [];
+        if (revisedPrompt) content.push({ type: "text", text: `Revised prompt: ${revisedPrompt}` });
+        if (savedPath) {
+          content.push({
+            type: "image",
+            name: imgName,
+            mimeType: guessImageMimeType(savedPath, "image/png"),
+            path: savedPath,
+            revisedPrompt,
+          });
+        }
+        previewTimeline.push({
+          id: `rollout_img_${++seq}`,
+          kind: "tool_call",
+          toolKind: "other",
+          title: "Image generation",
+          status: pl.status === "failed" ? "failed" : "completed",
+          content,
+          locations: savedPath ? [{ path: savedPath }] : [],
+          rawInput: null,
+          rawOutput: savedPath ? { savedPath, revisedPrompt } : { revisedPrompt },
+          createdAt: ts,
+          updatedAt: ts,
+        });
       }
       continue;
     }
@@ -934,18 +1051,40 @@ export function buildTurnSummary(session, turnStartIndex = 0, turnId = session?.
   const assistantChunks = [];
   const modifiedFileSet = new Set();
   const commandsRun = [];
+  const generatedImages = [];
+  const seenImageKeys = new Set();
+  const pushGeneratedImage = (img) => {
+    if (!img || typeof img !== "object") return;
+    const key = img.path || img.imageId || img.uri || img.name;
+    if (!key || seenImageKeys.has(key)) return;
+    seenImageKeys.add(key);
+    generatedImages.push({
+      ...(img.imageId ? { imageId: img.imageId } : {}),
+      ...(img.path ? { path: img.path } : {}),
+      ...(img.uri ? { uri: img.uri } : {}),
+      name: img.name || (img.path ? path.basename(img.path) : "image.png"),
+      mimeType: img.mimeType || "image/png",
+      ...(img.revisedPrompt ? { revisedPrompt: img.revisedPrompt } : {}),
+    });
+  };
   let toolCallsCount = 0;
 
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
-    if (item.kind === "assistant" && item.text) {
-      assistantChunks.push(item.text);
+    if (item.kind === "assistant") {
+      if (item.text) assistantChunks.push(item.text);
+      if (Array.isArray(item.images)) {
+        for (const img of item.images) pushGeneratedImage(img);
+      }
     } else if (item.kind === "tool_call") {
       toolCallsCount += 1;
+      const includeGeneratedImg = item.status !== "failed" && !isReadOnlyViewImageTool(item);
       if (Array.isArray(item.content)) {
         for (const c of item.content) {
           if (c?.type === "diff" && c.path) {
             modifiedFileSet.add(String(c.path));
+          } else if (includeGeneratedImg && c?.type === "image") {
+            pushGeneratedImage(c);
           }
         }
       }
@@ -966,6 +1105,7 @@ export function buildTurnSummary(session, turnStartIndex = 0, turnId = session?.
     assistantText: assistantChunks.join("\n\n"),
     modifiedFiles: Array.from(modifiedFileSet),
     commandsRun: commandsRun.slice(-10),
+    generatedImages,
     toolCallsCount,
   };
 }
@@ -1050,8 +1190,10 @@ export class CodexAcpBridge {
     // 进程重启后，即使恢复同一会话也不能复用旧审批身份。
     this.bridgeInstanceId = crypto.randomUUID();
     this.itemSeq = 0;
+    this.imageSeq = 0;
     this.turnSeq = 0;
     this.eventWriteSeq = 0;
+    this.generatedImageCache = new Map();
     this.loadedIndex = false;
     this.cachedConfigOptions = [];
     this.cachedModes = null;
@@ -1975,6 +2117,394 @@ export class CodexAcpBridge {
     };
   }
 
+  _cacheGeneratedImage(entry) {
+    if (!entry) return;
+    if (this.generatedImageCache.size >= 80) {
+      const oldestKey = this.generatedImageCache.keys().next().value;
+      if (oldestKey !== undefined) this.generatedImageCache.delete(oldestKey);
+    }
+    if (entry.imageId) {
+      this.generatedImageCache.set(`id:${entry.imageId}`, entry);
+    }
+    if (entry.path) {
+      this.generatedImageCache.set(`path:${normalizeWorkspacePath(entry.path)}`, entry);
+    }
+  }
+
+  _storeGeneratedImage(session, opts = {}) {
+    const rawMime = typeof opts.mimeType === "string" && opts.mimeType.trim() ? opts.mimeType.trim() : "";
+    let data = typeof opts.data === "string" ? opts.data.trim() : "";
+    let mimeType = rawMime;
+    if (data.startsWith("data:")) {
+      const m = data.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\r\n]+)$/);
+      if (m) {
+        mimeType = mimeType || m[1];
+        data = m[2];
+      }
+    }
+    const rawUri = typeof opts.uri === "string" ? opts.uri.trim() : "";
+    const explicitPath = typeof opts.path === "string" ? opts.path.trim() : "";
+    let localPath = explicitPath || uriToLocalPath(rawUri);
+    if (!localPath && rawUri && !/^https?:\/\//i.test(rawUri) && !/^data:/i.test(rawUri)) {
+      localPath = rawUri;
+    }
+    if (localPath && !path.isAbsolute(localPath)) {
+      const baseDir = session?.worktree?.worktreePath || session?.cwd || this.defaultCwd;
+      if (baseDir) localPath = path.resolve(baseDir, localPath);
+    }
+
+    const guessedMime = mimeType || guessImageMimeType(localPath || opts.name || rawUri, "image/png");
+    const safeMime = guessedMime.startsWith("image/") ? guessedMime : "image/png";
+    const ext = IMAGE_EXT_BY_MIME[safeMime.toLowerCase()] || "png";
+    const imageId = opts.imageId || `img_${++this.imageSeq}_${Date.now().toString(36)}`;
+    let byteLength = 0;
+    let dataUrl = "";
+
+    if (data) {
+      const cleanBase64 = data.replace(/\s+/g, "");
+      try {
+        const buf = Buffer.from(cleanBase64, "base64");
+        if (buf.length > 0) {
+          byteLength = buf.length;
+          dataUrl = `data:${safeMime};base64,${cleanBase64}`;
+          // 无已有落盘文件且配置了 dataDir 时，持久化到插件目录以便后续历史会话复查与编辑器打开
+          if (this.dataDir && (!localPath || !fs.existsSync(localPath))) {
+            const safeSessionFolder = toSafeEventFileName(session?.sessionId || "session").replace(/\.json$/i, "");
+            const imgDir = path.join(this.dataDir, "generated-images", safeSessionFolder);
+            fs.mkdirSync(imgDir, { recursive: true });
+            const fileName = `${imageId}.${ext}`;
+            const diskPath = path.join(imgDir, fileName);
+            fs.writeFileSync(diskPath, buf);
+            localPath = diskPath;
+          }
+        }
+      } catch {
+        // 忽略损坏的 base64 数据
+      }
+    }
+
+    const finalName =
+      (typeof opts.name === "string" && opts.name.trim()) ||
+      (localPath ? path.basename(localPath) : `${imageId}.${ext}`);
+    const meta = {
+      type: "image",
+      imageId,
+      name: finalName,
+      mimeType: safeMime,
+      ...(localPath ? { path: localPath } : {}),
+      ...(rawUri ? { uri: rawUri } : {}),
+      ...(opts.revisedPrompt ? { revisedPrompt: String(opts.revisedPrompt).trim() } : {}),
+      ...(byteLength > 0 ? { byteLength } : {}),
+    };
+    if (dataUrl) {
+      this._cacheGeneratedImage({
+        imageId,
+        path: localPath || "",
+        name: finalName,
+        mimeType: safeMime,
+        dataUrl,
+        byteLength,
+      });
+    }
+    return meta;
+  }
+
+  _normalizeToolCallPayload(session, rawContent, rawOutput, toolCallId) {
+    const baseItems = formatToolCallContent(rawContent);
+    const out = [];
+    let revisedPrompt =
+      rawOutput && typeof rawOutput === "object" && typeof rawOutput.revisedPrompt === "string"
+        ? rawOutput.revisedPrompt.trim()
+        : "";
+    for (const item of baseItems) {
+      if (item?.type === "text" && typeof item.text === "string") {
+        const m = item.text.match(/^Revised prompt:\s*(.+)$/is);
+        if (m && !revisedPrompt) revisedPrompt = m[1].trim();
+      }
+    }
+
+    let imgIdx = 0;
+    const convertImageBlock = (block) => {
+      if (!block || typeof block !== "object") return null;
+      if (block.type === "image") {
+        // 已标准化且不含原始 base64 负载的轻量图片条目直接复用，避免二次更新重复写盘或丢失字段
+        if (block.imageId && !block.data) return block;
+        const hintId = toolCallId ? `${toolCallId}_${++imgIdx}` : undefined;
+        return this._storeGeneratedImage(session, {
+          imageId: hintId,
+          data: block.data,
+          mimeType: block.mimeType,
+          uri: block.uri || (rawOutput && typeof rawOutput.savedPath === "string" ? rawOutput.savedPath : ""),
+          name: block.name,
+          revisedPrompt,
+        });
+      }
+      if (block.type === "resource" && block.resource && typeof block.resource === "object") {
+        const res = block.resource;
+        if (
+          (typeof res.mimeType === "string" && res.mimeType.startsWith("image/")) ||
+          isImageFilePath(res.uri || "")
+        ) {
+          const hintId = toolCallId ? `${toolCallId}_${++imgIdx}` : undefined;
+          return this._storeGeneratedImage(session, {
+            imageId: hintId,
+            data: res.blob,
+            mimeType: res.mimeType,
+            uri: res.uri,
+            name: res.name,
+            revisedPrompt,
+          });
+        }
+      }
+      if (block.type === "resource_link") {
+        const uri = block.uri || "";
+        const name = block.name || "";
+        const mime = block.mimeType || "";
+        if ((typeof mime === "string" && mime.startsWith("image/")) || isImageFilePath(uri) || isImageFilePath(name)) {
+          const hintId = toolCallId ? `${toolCallId}_${++imgIdx}` : undefined;
+          return this._storeGeneratedImage(session, {
+            imageId: hintId,
+            mimeType: mime || guessImageMimeType(uri || name),
+            uri: uri || name,
+            name: name || (uri ? path.basename(uriToLocalPath(uri) || uri) : ""),
+            revisedPrompt,
+          });
+        }
+      }
+      return null;
+    };
+
+    let hasImage = false;
+    for (const item of baseItems) {
+      if (!item || typeof item !== "object") {
+        out.push(item);
+        continue;
+      }
+      const directImg = convertImageBlock(item);
+      if (directImg) {
+        hasImage = true;
+        out.push(directImg);
+        continue;
+      }
+      if (item.type === "content" && item.content && typeof item.content === "object") {
+        const innerImg = convertImageBlock(item.content);
+        if (innerImg) {
+          hasImage = true;
+          out.push(innerImg);
+          continue;
+        }
+      }
+      out.push(item);
+    }
+
+    // 兜底：若部分工具/MCP 只把图片数据或保存路径放在 rawOutput 中，补充提取并清理重复大字符串
+    if (!hasImage && rawOutput && typeof rawOutput === "object" && !Array.isArray(rawOutput)) {
+      if (Array.isArray(rawOutput.content)) {
+        for (const entry of rawOutput.content) {
+          const converted = convertImageBlock(entry);
+          if (converted) {
+            hasImage = true;
+            out.push(converted);
+          }
+        }
+      }
+      if (
+        !hasImage &&
+        typeof rawOutput.result === "string" &&
+        rawOutput.result.length > 128 &&
+        (/^[A-Za-z0-9+/=\r\n]+$/.test(rawOutput.result.slice(0, 128)) || rawOutput.savedPath || rawOutput.revisedPrompt)
+      ) {
+        const converted = this._storeGeneratedImage(session, {
+          imageId: toolCallId ? `${toolCallId}_${++imgIdx}` : undefined,
+          data: rawOutput.result,
+          mimeType: "image/png",
+          uri: typeof rawOutput.savedPath === "string" ? rawOutput.savedPath : "",
+          revisedPrompt,
+        });
+        hasImage = true;
+        out.push(converted);
+      } else if (!hasImage && typeof rawOutput.savedPath === "string" && rawOutput.savedPath.trim()) {
+        const converted = this._storeGeneratedImage(session, {
+          imageId: toolCallId ? `${toolCallId}_${++imgIdx}` : undefined,
+          uri: rawOutput.savedPath.trim(),
+          revisedPrompt,
+        });
+        hasImage = true;
+        out.push(converted);
+      }
+    }
+
+    return {
+      content: out,
+      rawOutput: sanitizeToolRawOutput(rawOutput, hasImage),
+    };
+  }
+
+  _appendAssistantImage(session, contentBlock, revision) {
+    if (!contentBlock || typeof contentBlock !== "object") return false;
+    let imgMeta = null;
+    if (contentBlock.type === "image") {
+      imgMeta = this._storeGeneratedImage(session, {
+        data: contentBlock.data,
+        mimeType: contentBlock.mimeType,
+        uri: contentBlock.uri,
+        name: contentBlock.name,
+      });
+    } else if (contentBlock.type === "resource" && contentBlock.resource) {
+      const res = contentBlock.resource;
+      if (res.mimeType?.startsWith("image/") || isImageFilePath(res.uri || "")) {
+        imgMeta = this._storeGeneratedImage(session, {
+          data: res.blob,
+          mimeType: res.mimeType,
+          uri: res.uri,
+          name: res.name,
+        });
+      }
+    } else if (contentBlock.type === "resource_link") {
+      const target = contentBlock.uri || contentBlock.name || "";
+      if (contentBlock.mimeType?.startsWith("image/") || isImageFilePath(target)) {
+        imgMeta = this._storeGeneratedImage(session, {
+          mimeType: contentBlock.mimeType || guessImageMimeType(target),
+          uri: contentBlock.uri || contentBlock.name,
+          name: contentBlock.name,
+        });
+      }
+    }
+    if (!imgMeta) return false;
+
+    const last = session.timeline[session.timeline.length - 1];
+    if (last && last.kind === "assistant" && last.streaming && last.turnId === revision.turnId) {
+      last.eventSeq = revision.eventSeq;
+      last.images = Array.isArray(last.images) ? [...last.images, imgMeta] : [imgMeta];
+      last.updatedAt = Date.now();
+      return true;
+    }
+    this._finalizeStreaming(session);
+    session.timeline.push({
+      ...revision,
+      id: `item_${++this.itemSeq}`,
+      kind: "assistant",
+      text: "",
+      images: [imgMeta],
+      streaming: true,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    if (session.timeline.length > 400) {
+      session.timeline.splice(0, session.timeline.length - 400);
+    }
+    return true;
+  }
+
+  async readSessionImage({ sessionId, imageId, path: requestedPath } = {}) {
+    await this.loadPersistedIndex();
+    if (imageId && this.generatedImageCache.has(`id:${imageId}`)) {
+      return { ...this.generatedImageCache.get(`id:${imageId}`) };
+    }
+
+    const session = sessionId ? this.sessions.get(sessionId) : null;
+    const persisted = sessionId ? this.persistedIndex.get(sessionId) : null;
+    const timeline = Array.isArray(session?.timeline) ? session.timeline : [];
+
+    // 收集该会话上下文明确记录过的图片路径集合
+    const knownImagePaths = new Set();
+    let matchedPath = "";
+    const collectKnown = (img) => {
+      if (!img || typeof img !== "object") return;
+      if (img.path) knownImagePaths.add(normalizeWorkspacePath(img.path));
+      if (imageId && img.imageId === imageId && img.path) matchedPath = img.path;
+    };
+    for (const item of timeline) {
+      if (Array.isArray(item.images)) item.images.forEach(collectKnown);
+      if (item.kind === "tool_call" && Array.isArray(item.content)) {
+        for (const c of item.content) {
+          if (c?.type === "image") collectKnown(c);
+        }
+      }
+    }
+    for (const img of session?.lastTurnSummary?.generatedImages || persisted?.lastTurnSummary?.generatedImages || []) {
+      collectKnown(img);
+    }
+
+    let rawTarget = typeof requestedPath === "string" ? requestedPath.trim() : "";
+    if (!rawTarget && matchedPath) rawTarget = matchedPath;
+    if (!rawTarget) {
+      throw new Error("未找到对应的图片或缺少图片路径。");
+    }
+
+    const fromUri = uriToLocalPath(rawTarget);
+    let candidate = fromUri || rawTarget;
+    if (!path.isAbsolute(candidate)) {
+      const baseCwd =
+        session?.worktree?.worktreePath ||
+        session?.cwd ||
+        persisted?.worktree?.worktreePath ||
+        persisted?.cwd ||
+        this.defaultCwd;
+      if (!baseCwd) throw new Error("无法解析相对图片路径。");
+      candidate = path.resolve(baseCwd, candidate);
+    } else {
+      candidate = path.resolve(candidate);
+    }
+
+    const cacheKey = `path:${normalizeWorkspacePath(candidate)}`;
+    if (this.generatedImageCache.has(cacheKey)) {
+      return { ...this.generatedImageCache.get(cacheKey) };
+    }
+
+    if (!isImageFilePath(candidate)) {
+      throw new Error("仅支持读取常见图片文件。");
+    }
+    if (!fs.existsSync(candidate)) {
+      throw new Error("图片文件不存在或已被清理。");
+    }
+
+    const realCandidate = fs.realpathSync(candidate);
+    const allowedRoots = [];
+    if (this.dataDir) allowedRoots.push(path.join(this.dataDir, "generated-images"));
+    for (const r of [
+      session?.cwd,
+      session?.worktree?.worktreePath,
+      session?.worktree?.repoRoot,
+      persisted?.cwd,
+      persisted?.worktree?.worktreePath,
+      this.defaultCwd,
+    ]) {
+      if (r && fs.existsSync(r)) {
+        try {
+          allowedRoots.push(fs.realpathSync(r));
+        } catch {
+          allowedRoots.push(path.resolve(r));
+        }
+      }
+    }
+    const isKnownSessionImage = knownImagePaths.has(normalizeWorkspacePath(candidate)) ||
+      knownImagePaths.has(normalizeWorkspacePath(realCandidate));
+    const isInsideAllowedRoot = allowedRoots.some((root) => isSubPathOf(realCandidate, root));
+    if (!isKnownSessionImage && !isInsideAllowedRoot) {
+      throw new Error("无权读取会话工作区或生图目录之外的文件。");
+    }
+
+    const stat = fs.statSync(realCandidate);
+    if (!stat.isFile()) throw new Error("目标路径不是有效图片文件。");
+    if (stat.size > 15 * 1024 * 1024) {
+      throw new Error("图片体积超过 15MB 预览上限，请在本地编辑器或系统看图工具中打开。");
+    }
+    const buf = fs.readFileSync(realCandidate);
+    const mimeType = guessImageMimeType(realCandidate, "image/png");
+    const dataUrl = `data:${mimeType};base64,${buf.toString("base64")}`;
+    const entry = {
+      imageId: imageId || "",
+      path: realCandidate,
+      name: path.basename(realCandidate),
+      mimeType,
+      dataUrl,
+      byteLength: buf.length,
+    };
+    this._cacheGeneratedImage(entry);
+    return entry;
+  }
+
   _appendChunk(session, kind, text, revision) {
     if (!text) return;
     const last = session.timeline[session.timeline.length - 1];
@@ -2050,6 +2580,8 @@ export class CodexAcpBridge {
       case "agent_message_chunk": {
         if (update.content?.type === "text") {
           this._appendChunk(session, "assistant", update.content.text, revision);
+        } else {
+          this._appendAssistantImage(session, update.content, revision);
         }
         break;
       }
@@ -2068,6 +2600,12 @@ export class CodexAcpBridge {
       }
       case "tool_call": {
         this._finalizeStreaming(session);
+        const normalizedPayload = this._normalizeToolCallPayload(
+          session,
+          update.content,
+          update.rawOutput,
+          update.toolCallId,
+        );
         session.timeline.push({
           ...revision,
           id: `tool_${update.toolCallId}`,
@@ -2076,10 +2614,10 @@ export class CodexAcpBridge {
           toolKind: update.kind ?? "other",
           title: update.title ?? update.name ?? "Tool Call",
           status: update.status ?? "pending",
-          content: formatToolCallContent(update.content),
+          content: normalizedPayload.content,
           locations: update.locations ?? [],
           rawInput: update.rawInput ?? null,
-          rawOutput: update.rawOutput ?? null,
+          rawOutput: normalizedPayload.rawOutput,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         });
@@ -2094,12 +2632,30 @@ export class CodexAcpBridge {
           if (update.title != null) existing.title = update.title;
           if (update.kind != null) existing.toolKind = update.kind;
           if (update.status != null) existing.status = update.status;
-          if (update.content != null) existing.content = formatToolCallContent(update.content);
           if (update.locations != null) existing.locations = update.locations;
           if (update.rawInput !== undefined) existing.rawInput = update.rawInput;
-          if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
+          if (update.content != null || update.rawOutput !== undefined) {
+            const normalizedPayload = this._normalizeToolCallPayload(
+              session,
+              update.content ?? existing.content,
+              update.rawOutput !== undefined ? update.rawOutput : existing.rawOutput,
+              update.toolCallId,
+            );
+            if (update.content != null || normalizedPayload.content.some((c) => c?.type === "image")) {
+              existing.content = normalizedPayload.content;
+            }
+            if (update.rawOutput !== undefined) {
+              existing.rawOutput = normalizedPayload.rawOutput;
+            }
+          }
           existing.updatedAt = Date.now();
         } else {
+          const normalizedPayload = this._normalizeToolCallPayload(
+            session,
+            update.content,
+            update.rawOutput,
+            update.toolCallId,
+          );
           session.timeline.push({
             ...revision,
             id: `tool_${update.toolCallId}`,
@@ -2108,10 +2664,10 @@ export class CodexAcpBridge {
             toolKind: update.kind ?? "other",
             title: update.title ?? update.name ?? "Tool Call",
             status: update.status ?? "in_progress",
-            content: formatToolCallContent(update.content),
+            content: normalizedPayload.content,
             locations: update.locations ?? [],
             rawInput: update.rawInput ?? null,
-            rawOutput: update.rawOutput ?? null,
+            rawOutput: normalizedPayload.rawOutput,
             createdAt: Date.now(),
             updatedAt: Date.now(),
           });

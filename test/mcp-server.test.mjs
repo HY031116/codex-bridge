@@ -407,6 +407,15 @@ test("三成员真实工作树和回环看板唤醒，主工具与面板均不�
   await Promise.all([server.connect(a),client.connect(b)]);
   const tools = (await client.listTools()).tools;
   assert.deepEqual(tools.find(x=>x.name==="codex_app_swarm")?._meta.ui.visibility,["app"]);
+  assert.deepEqual(tools.find(x=>x.name==="codex_app_read_image")?._meta.ui.visibility,["app"]);
+  const appHtml = await fs.readFile(path.join(process.cwd(), "ui", "dist", "app.html"), "utf-8");
+  assert.match(appHtml, /codex_app_read_image/);
+  assert.match(appHtml, /generated-images-grid/);
+  assert.match(appHtml, /md-inline-img/);
+  const imgTarget = path.join(cwd, "sample-output.png");
+  await fs.writeFile(imgTarget, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"));
+  const readImgRes = await client.callTool({ name: "codex_app_read_image", arguments: { path: imgTarget } });
+  assert.match(readImgRes.structuredContent.image.dataUrl, /^data:image\/png;base64,/);
   const call = async (name,args={}) => {
     const r = await client.callTool({name:"codex_"+name,arguments:args});
     assert.ok(!r.isError,r.content[0].text);
