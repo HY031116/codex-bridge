@@ -790,6 +790,9 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
   const postFields = {
     to: address, body: id.max(8000), wake: z.boolean().optional(), steer: z.boolean().optional(),
     expectedTurnId: id.optional(),
+    type: z.enum(["update", "question", "escalation", "handoff", "review"]).optional(),
+    replyTo: id.optional(),
+    taskId: id.optional(),
   };
   const register = (key, description, fields, fn) => server.registerTool("codex_swarm_" + key,
     { description, inputSchema: z.object(fields) }, async args => {
@@ -799,7 +802,11 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
 
   function compact(s) {
     return {
-      swarmId: s.swarmId, status: s.status, seq: s.seq, alert: s.alert,
+      swarmId: s.swarmId, status: s.status, seq: s.seq,
+      coordinatorSeq: s.coordinatorSeq ?? 0,
+      coordinatorReadSeq: s.coordinatorReadSeq ?? 0,
+      openRequestCount: (s.openRequests || []).length,
+      alert: s.alert,
       workers: s.workers.map(({ name, state, sessionId, activeTurnId, lastError }) =>
         ({ name, state, sessionId, activeTurnId, lastError })),
     };
@@ -838,16 +845,21 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
   });
   register("spawn", "追加成员，tasks 或 n 将展开带序号的分片", { swarmId: id, workers },
     async ({swarmId,workers}) => compact(await manager.spawn(swarmId,workers)));
-  register("post", "向成员或 all 派发消息，插话需提供当前回合编号", { swarmId:id, ...postFields },
+  register("post", "向成员或 all 派发消息；回复 Worker 的 question/escalation 时传 replyTo 关闭待办并唤醒", { swarmId:id, ...postFields },
     async args => {
       const { seq, messageId, delivery } = await manager.post(args.swarmId,args);
       return { seq, messageId, delivery };
     });
-  register("snapshot", "列出协作组或读取任务及看板增量", {
+  register("snapshot", "列出协作组或读取任务、待回复请求及看板增量", {
     swarmId:id.optional(), sinceSeq:z.number().int().nonnegative().optional(),
+    ackCoordinatorSeq:z.number().int().nonnegative().optional(),
+    actionableOnly:z.boolean().optional(),
     includeWorkers:z.boolean().optional(), maxChars:z.number().int().min(200).max(24000).optional(),
-  }, async ({swarmId,sinceSeq=0,includeWorkers=true,maxChars=2400}) => {
+  }, async ({swarmId,sinceSeq=0,ackCoordinatorSeq,actionableOnly=false,includeWorkers=true,maxChars=2400}) => {
     if (!swarmId) return { swarms: await manager.list() };
+    if (ackCoordinatorSeq != null) {
+      await manager.coordinatorInbox(swarmId, { ackUpToSeq: ackCoordinatorSeq });
+    }
     const s = await details(await manager.get(swarmId));
     const result = compact(s);
     if (!includeWorkers) delete result.workers;
@@ -855,20 +867,23 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     let budget = maxChars;
     for (const m of s.board) {
       if (m.seq <= sinceSeq) continue;
+      if (actionableOnly && m.priority !== "actionable") continue;
       if (budget <= 0) break;
       const body = clip(m.body,Math.min(600,budget));
-      board.push({ seq:m.seq, from:m.from, to:m.to, type:m.type, delivery:m.delivery, body });
-      budget -= body.length + 100;
+      board.push({ seq:m.seq, messageId:m.messageId, from:m.from, to:m.to, type:m.type, priority:m.priority, replyTo:m.replyTo, delivery:m.delivery, body });
+      budget -= body.length + 120;
     }
     return { ...result, board, nextSeq:board.at(-1)?.seq ?? sinceSeq,
-      tasks:s.tasks.map(t=>({taskId:t.taskId,owner:t.owner,status:t.status,summary:clip(t.summary,180)})),
+      openRequests:(s.openRequests || []).map(r=>({seq:r.seq,messageId:r.messageId,from:r.from,type:r.type,body:clip(r.body,240)})),
+      tasks:s.tasks.map(t=>({taskId:t.taskId,owner:t.owner,status:t.status,stoppedWithoutReport:Boolean(t.stoppedWithoutReport),evidence:t.evidence ? clip(t.evidence,120) : undefined,summary:clip(t.summary,180)})),
       pendingPermissions:s.pendingPermissions.length,
       worktreeDiffs:s.worktreeDiffs.map(({workerName,branch,changedFiles})=>({workerName,branch,changedFiles})) };
   });
-  register("wait", "生成逐成员绑定回合的后台等待命令，唤醒后重新获取目标", {
+  register("wait", "生成逐成员绑定回合与高优协作游标的后台等待命令，唤醒后直接获得待办摘要", {
     swarmId:id, mode:z.enum(["any","all"]).optional(), timeoutSec:z.number().int().positive().optional(),
     autoDelegateSec:z.number().nonnegative().optional(),
-  }, async ({swarmId,mode="any",timeoutSec=1800,autoDelegateSec=0}) => {
+    allBoardEvents:z.boolean().optional(),
+  }, async ({swarmId,mode="any",timeoutSec=1800,autoDelegateSec=0,allBoardEvents=false}) => {
     const s = await manager.get(swarmId);
     const targets = s.workers.filter(w=>w.activeTurnId).map(w=>w.sessionId+"@"+w.activeTurnId);
     if (!targets.length) return { ...compact(s), waitCommand:null, summary:clip(s.summary,1000) };
@@ -876,8 +891,10 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     const script = path.join(PLUGIN_ROOT,"scripts","wait-turn.mjs");
     const dir = activeBridge.dataDir || path.join(PLUGIN_ROOT,".data");
     const args = targets.map(t=>'--target "' + t + '"').join(" ");
-    const waitCommand = `node "${script}" --data-dir "${dir}" ${args} --mode ${mode} --timeout ${timeoutSec} --swarm ${swarmId}@${s.seq} --auto-delegate-sec ${autoDelegateSec}`;
-    return { swarmId, seq:s.seq, waitCommand };
+    const cursorSeq = allBoardEvents ? s.seq : (s.coordinatorSeq ?? s.seq);
+    const boardFlag = allBoardEvents ? " --all-board-events" : "";
+    const waitCommand = `node "${script}" --data-dir "${dir}" ${args} --mode ${mode} --timeout ${timeoutSec} --swarm ${swarmId}@${cursorSeq}${boardFlag} --auto-delegate-sec ${autoDelegateSec}`;
+    return { swarmId, seq:s.seq, coordinatorSeq:s.coordinatorSeq ?? 0, waitCommand };
   });
   register("stop", "停止单个成员或整个组，保留工作树", { swarmId:id, workerName:id.optional() },
     async ({swarmId,workerName})=>compact(await manager.stop(swarmId,workerName)));

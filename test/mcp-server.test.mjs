@@ -412,6 +412,10 @@ test("三成员真实工作树和回环看板唤醒，主工具与面板均不�
   assert.match(appHtml, /codex_app_read_image/);
   assert.match(appHtml, /generated-images-grid/);
   assert.match(appHtml, /md-inline-img/);
+  assert.match(appHtml, /swarmReqStrip/);
+  assert.match(appHtml, /data-swarm-reply-to/);
+  assert.match(appHtml, /data-swarm-nudge-worker/);
+  assert.match(appHtml, /lastTurnSummary\?\.generatedImages/);
   const imgTarget = path.join(cwd, "sample-output.png");
   await fs.writeFile(imgTarget, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"));
   const readImgRes = await client.callTool({ name: "codex_app_read_image", arguments: { path: imgTarget } });
@@ -450,6 +454,17 @@ test("三成员真实工作树和回环看板唤醒，主工具与面板均不�
   const delta = await call("swarm_snapshot",{swarmId,sinceSeq:before.seq});
   assert.ok(delta.board.every(m=>m.seq>before.seq));
   assert.ok(delta.board.some(m=>m.from==="reviewer" && m.body==="请复核"));
+  assert.equal(Array.isArray(delta.openRequests),true);
+  assert.equal(typeof delta.coordinatorSeq,"number");
+  const askRes = await board.callTool({name:"board_post",arguments:{to:"coordinator",type:"question",body:"需要确认输出路径？"}});
+  assert.ok(!askRes.isError,askRes.content[0].text);
+  const askMsg = JSON.parse(askRes.content[0].text);
+  const snapWithAsk = await call("swarm_snapshot",{swarmId,actionableOnly:true});
+  assert.equal(snapWithAsk.openRequests.some(r=>r.messageId===askMsg.messageId),true);
+  await call("swarm_post",{swarmId,to:"reviewer",replyTo:askMsg.messageId,body:"放在 docs/ 下"});
+  const snapAfterReply = await call("swarm_snapshot",{swarmId,ackCoordinatorSeq:snapWithAsk.coordinatorSeq});
+  assert.equal(snapAfterReply.openRequests.some(r=>r.messageId===askMsg.messageId),false);
+  assert.ok(snapAfterReply.coordinatorReadSeq>=snapWithAsk.coordinatorSeq);
   assert.equal(prompts.filter(p=>p.sessionId==="sess_mcp_2").length,2);
   assert.match(prompts.at(-1).prompt[0].text,/请复核/);
   assert.equal((await call("app_snapshot")).swarms[0].swarmId,swarmId);

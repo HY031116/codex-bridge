@@ -90,3 +90,71 @@ test("取消未退出前不超额启动，迟到终态只释放原槽位", async
   assert.equal(calls.length,2);
   assert.equal((await m.get(id)).workers[0].state,"killed");
 });
+
+test("协调者邮箱、replyTo 闭环、未报告停机检出与上游依赖自动 Handoff DAG", async t => {
+  const { manager: m, id, calls } = await setup(t, {
+    workers: [
+      { name: "builder", role: "实现" },
+      { name: "reviewer", role: "审查", dependsOn: ["builder"] },
+    ],
+  });
+  assert.equal(calls.length, 1);
+
+  // 1. 普通低噪 update 不应推进 coordinatorSeq
+  const baseCoordSeq = (await m.get(id)).coordinatorSeq;
+  await m.report(id, "builder", { status: "in_progress", summary: "正在修改模块" });
+  assert.equal((await m.get(id)).coordinatorSeq, baseCoordSeq);
+
+  // 2. Worker 发起 question 提问 -> 推进 coordinatorSeq 并进入 openRequests；本轮正常等待不误报停机未报告
+  const ask = await m.post(id, { to: "coordinator", type: "question", body: "是否兼容旧参数？" }, "builder");
+  const afterAsk = await m.get(id);
+  assert.ok(afterAsk.coordinatorSeq > baseCoordSeq);
+  assert.equal(afterAsk.openRequests.length, 1);
+  assert.equal(afterAsk.openRequests[0].messageId, ask.messageId);
+  await m.turn("builder", "t1", "completed");
+  assert.equal((await m.get(id)).tasks[0].stoppedWithoutReport, false);
+
+  // 3. 协调者带 replyTo 回复 -> 自动关闭 openRequests 并唤醒 builder
+  await m.post(id, { to: "builder", replyTo: ask.messageId, body: "保持兼容。" });
+  const afterReply = await m.get(id);
+  assert.equal(afterReply.openRequests.length, 0);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1][1], /保持兼容/);
+
+  // 4. Worker 未调 task_report/worker_wait 直接停机 -> 检出 stoppedWithoutReport 并升级提醒
+  const beforeSilentSeq = (await m.get(id)).coordinatorSeq;
+  await m.turn("builder", "t2", "completed");
+  const afterSilent = await m.get(id);
+  assert.equal(afterSilent.tasks[0].stoppedWithoutReport, true);
+  assert.ok(afterSilent.coordinatorSeq > beforeSilentSeq);
+
+  // 5. 调 reportWait 不再被误判为未报告停机
+  await m.post(id, { to: "builder", body: "再核对一下" });
+  await m.reportWait(id, "builder", { summary: "等待外部构建" });
+  await m.turn("builder", "t3", "completed");
+  assert.equal((await m.get(id)).tasks[0].stoppedWithoutReport, false);
+
+  // 6. 上游报告 done + evidence + nextStep -> 以 worker_done 通知协调者，并自动将 Handoff 注入下游 reviewer 唤醒 prompt
+  await m.report(id, "builder", {
+    status: "done",
+    summary: "已实现兼容层",
+    evidence: "npm test 53/53 通过",
+    nextStep: "重点审查边界校验",
+  });
+  const afterDone = await m.get(id);
+  assert.equal(afterDone.tasks[0].stoppedWithoutReport, false);
+  assert.ok(afterDone.board.some((msg) => msg.type === "worker_done" && msg.from === "builder"));
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3][0], "reviewer");
+  assert.match(calls[3][1], /上游依赖交接 Handoff/);
+  assert.match(calls[3][1], /已实现兼容层/);
+  assert.match(calls[3][1], /npm test 53\/53 通过/);
+  assert.match(calls[3][1], /重点审查边界校验/);
+
+  // 7. 协调者读取收件箱并确认游标
+  const inbox = await m.coordinatorInbox(id, { unreadOnly: true });
+  assert.ok(inbox.messages.length >= 2);
+  assert.equal(inbox.coordinatorReadSeq, afterDone.coordinatorSeq);
+  const emptyInbox = await m.coordinatorInbox(id, { unreadOnly: true });
+  assert.equal(emptyInbox.messages.length, 0);
+});

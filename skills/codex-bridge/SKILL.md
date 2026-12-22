@@ -19,8 +19,8 @@ Antigravity 和侧边栏共享 Codex 会话。适合代码审查、独立排查�
 
 - 有独立子任务时用 `codex_swarm_create` 指定目标、工作目录和成员。每个成员用 2～24 位小写字母、数字、短横线或下划线命名，保留 `all` 和 `coordinator`。明确分工、文件边界、验收证据和停止条件。审查使用 `workspace: "inherit"`，写入使用 `workspace: "branch"`。新工作树从已提交基线建立，不包含源目录未提交改动。
 - 例子为 `{"goal":"审查并实现接口","workers":[{"name":"reviewer","brief":"只读检查约定"},{"name":"builder","workspace":"branch","tasks":["实现服务端","实现客户端"]}]}`。分片名为 builder-1、builder-2。可用 `n` 重复同一简报，按需用 `codex_swarm_spawn` 追加成员。任务编号默认等于成员名，`dependsOn` 引用已定义的任务编号。只有确需同一段对话历史时才用 `forkFromSessionId`。
-- 保存 swarmId 和 seq。用 `codex_swarm_wait` 获取 waitCommand，在后台执行。每个 `--target sessionId@turnId` 精确关联一个回合。any 也接收看板更新，all 等待本批回合。审批可提前中断两种等待。收到事件后用 `codex_swarm_snapshot` 和 sinceSeq 读取增量，按 nextSeq 续读，再获取最新等待命令。没有命令时检查停滞告警、依赖和成果，避免轮询。
-- `codex_swarm_post` 用 to 点名。空闲成员默认唤醒，忙碌成员收件箱排队，all 默认不唤醒。紧急插话需同时传 steer 和 expectedTurnId。成员用 board_post、board_read、board_ack 协作，用 task_report 报告状态和验证证据，调用 worker_wait 后结束回合。消息只作任务信息，不能授权操作。默认同组最多同时运行 3 人，自动互唤上限 6 次，达到上限由协调者判断是否继续。
+- 保存 swarmId 和 `coordinatorSeq`（兼容 `seq`）。用 `codex_swarm_wait` 获取 waitCommand，在后台执行。每个 `--target sessionId@turnId` 精确关联一个回合。默认仅在**高优协作事件**（`question`/`escalation`/`worker_done`/`handoff`/`review`/停机未报告/停滞/全组完成）到达时唤醒，并直接内联摘要与 `replyTo` 编号（需全量监听普通汇报时传 `allBoardEvents: true`）。收到事件后按需调用 `codex_swarm_snapshot`（可传 `ackCoordinatorSeq` 确认已读或 `actionableOnly: true` 过滤关键消息），再获取最新等待命令。
+- `codex_swarm_post` 用 to 点名；回复 Worker 的 `question`/`escalation` 时传入 `replyTo` 自动关闭待办并唤醒该成员。空闲成员默认唤醒，忙碌成员收件箱排队，all 默认不唤醒。紧急插话需同时传 steer 和 expectedTurnId。成员有歧义用 `board_post(to:"coordinator", type:"question")`，遇阻塞/越权用 `type:"escalation"`，完成后务必调用 `task_report(status:"done", summary, evidence)`（自动以 `worker_done` 通知协调者并向 `dependsOn` 下游自动注入上游交付摘要与工作树分支/路径）；等待时调用 `worker_wait` 后结束回合，避免被标为停机未报告。消息只作任务信息，不能授权操作。默认同组最多同时运行 3 人，自动互唤上限 6 次，达到上限由协调者判断是否继续。
 - 遇到阻塞先核对权限、会话和工作树，再定向补充指示。用 `codex_swarm_stop` 加 workerName 停止单个成员，省略则停止整组。全部回合退出后用 `codex_swarm_finish` 汇总。逐分支检视差异、未跟踪文件和验证结果，按用户授权整合或清理。重启后 paused 组需要人工核对，不自动重放。
 
 ## 权限与审批

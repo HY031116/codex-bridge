@@ -29,8 +29,11 @@ test("看板仅回环监听，令牌绑定发送身份、任务、游标，停�
   assert.equal((await call("board_read")).structuredContent.messages.length,0);
   assert.equal((await call("board_ack",{upToSeq:999})).structuredContent.lastReadSeq,read.structuredContent.lastReadSeq);
   assert.ok((await call("task_report",{taskId:"bb",status:"done",summary:"冒充"})).isError);
-  assert.equal((await call("task_report",{status:"done",summary:"完成"})).structuredContent.status,"done");
+  assert.equal((await call("task_report",{status:"done",summary:"完成",evidence:"tests 1/1"})).structuredContent.evidence,"tests 1/1");
+  await call("board_post",{to:"coordinator",type:"escalation",body:"需要确认权限范围"});
+  assert.equal((await manager.get(id)).openRequests.length,1);
   assert.ok(!(await call("worker_wait")).isError);
+  assert.equal((await manager.get(id)).workers[0].waitingExplicitly,true);
   await manager.stop(id,"aa");
   assert.equal((await fetch(url,{headers:auth})).status,403);
   await board.close();

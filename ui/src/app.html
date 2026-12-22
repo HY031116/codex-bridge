@@ -2500,6 +2500,38 @@
         max-height: 180px;
         overflow-y: auto;
       }
+      .swarm-req-strip {
+        padding: 8px 14px;
+        border-bottom: 1px solid var(--border-1);
+        background: rgba(56, 189, 248, 0.06);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        flex-shrink: 0;
+        max-height: 160px;
+        overflow-y: auto;
+      }
+      .swarm-req-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        color: var(--fg-1);
+      }
+      .swarm-req-meta {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .swarm-msg.actionable {
+        border-left: 2px solid var(--ring);
+      }
+      .swarm-task-chip.silent {
+        border-color: rgba(251, 191, 36, 0.55);
+        color: var(--warn, #d97706);
+      }
       .swarm-perm-item {
         display: flex;
         align-items: center;
@@ -2910,6 +2942,7 @@
         <section id="swarmView" class="swarm-view" style="display:none">
           <div id="swarmHero" class="swarm-hero"></div>
           <div id="swarmPermStrip" class="swarm-perm-strip" style="display:none"></div>
+          <div id="swarmReqStrip" class="swarm-req-strip" style="display:none"></div>
           <div class="swarm-grid">
             <aside id="swarmWorkersCol" class="swarm-workers-col"></aside>
             <div class="swarm-main-col">

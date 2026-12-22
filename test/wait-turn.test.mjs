@@ -447,3 +447,58 @@ test("等待者可以延后通知但不能提前原有审批委托期限", async
   await writeEvent(dir,"A",{turnId:"t",status:"waiting_permission",pendingPermissions:[p]});
   assert.equal(JSON.parse((await runWaitScript([...args,"--auto-delegate-sec","1"])).stdout).timedOut,true);
 });
+
+test("Swarm 等待仅因高优协作事件唤醒并内联输出待回复请求摘要", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "swarm-actionable-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await writeEvent(dir, "W1", { turnId: "t1", status: "running" });
+  const base = path.join(dir, "swarms", "swarm_001");
+  await fs.mkdir(base, { recursive: true });
+
+  // 1. 低噪 update 仅推进 seq 不推进 coordinatorSeq -> 默认不应误唤醒协调者
+  await fs.writeFile(
+    path.join(base, "swarm.json"),
+    JSON.stringify({ swarmId: "swarm_001", title: "联调组", seq: 4, coordinatorSeq: 1, alert: null }),
+  );
+  await fs.writeFile(
+    path.join(base, "board.jsonl"),
+    [
+      JSON.stringify({ seq: 4, messageId: "m4", from: "builder", to: ["coordinator"], type: "update", body: "正在读文件" }),
+    ].join("\n") + "\n",
+  );
+  const quiet = await runWaitScript([
+    "--json", "--data-dir", dir, "--timeout", "0.25", "--target", "W1@t1", "--swarm", "swarm_001@1",
+  ]);
+  assert.equal(JSON.parse(quiet.stdout).timedOut, true);
+
+  // 显式传 --all-board-events 时则按全量 seq 唤醒
+  const verbose = await runWaitScript([
+    "--json", "--data-dir", dir, "--timeout", "0.3", "--target", "W1@t1", "--swarm", "swarm_001@1", "--all-board-events",
+  ]);
+  assert.equal(JSON.parse(verbose.stdout).events[0].status, "board_update");
+
+  // 2. 新增高优 question 推进 coordinatorSeq -> 立即唤醒并内联输出 replyTo、未报告成员与确认命令
+  await fs.writeFile(
+    path.join(base, "swarm.json"),
+    JSON.stringify({ swarmId: "swarm_001", title: "联调组", seq: 5, coordinatorSeq: 5, alert: null }),
+  );
+  await fs.writeFile(
+    path.join(base, "tasks.json"),
+    JSON.stringify([{ taskId: "reviewer", owner: "reviewer", status: "in_progress", stoppedWithoutReport: true }]),
+  );
+  await fs.writeFile(
+    path.join(base, "board.jsonl"),
+    [
+      JSON.stringify({ seq: 4, messageId: "m4", from: "builder", to: ["coordinator"], type: "update", body: "正在读文件" }),
+      JSON.stringify({ seq: 5, messageId: "msg_q_5", from: "builder", to: ["coordinator"], type: "question", priority: "actionable", body: "是否允许改动接口？" }),
+    ].join("\n") + "\n",
+  );
+  const woke = await runWaitScript([
+    "--data-dir", dir, "--timeout", "2", "--target", "W1@t1", "--swarm", "swarm_001@1",
+  ]);
+  assert.match(woke.stdout, /Swarm 协调者通知/);
+  assert.match(woke.stdout, /replyTo=msg_q_5/);
+  assert.match(woke.stdout, /是否允许改动接口/);
+  assert.match(woke.stdout, /@reviewer/);
+  assert.match(woke.stdout, /ackCoordinatorSeq: 5/);
+});

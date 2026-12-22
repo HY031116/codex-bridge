@@ -139,6 +139,7 @@ const el = {
   swarmView: document.getElementById("swarmView"),
   swarmHero: document.getElementById("swarmHero"),
   swarmPermStrip: document.getElementById("swarmPermStrip"),
+  swarmReqStrip: document.getElementById("swarmReqStrip"),
   swarmWorkersCol: document.getElementById("swarmWorkersCol"),
   swarmTasksStrip: document.getElementById("swarmTasksStrip"),
   swarmBoardScroll: document.getElementById("swarmBoardScroll"),
@@ -273,10 +274,12 @@ const state = {
   activeSwarm: null,
   swarmDrillSessionId: null,
   swarmPostTarget: "",
+  swarmReplyTo: null,
   swarmBusy: false,
   inFlightSwarmPoll: false,
   lastSwarmHeroSig: "",
   lastSwarmPermSig: "",
+  lastSwarmReqSig: "",
   lastSwarmWorkersSig: "",
   lastSwarmTasksSig: "",
   lastSwarmBoardSig: "",
@@ -1076,25 +1079,25 @@ function applyServerSnapshot(payload, meta = null) {
             state.runStartedAt = null;
           }
 
-          // 开启“自动回传”时，检测到会话从运行中/审批中完成为 idle，自动把结构化交接摘要发回主对话
+          // 开启“自动回传”时，检测到会话完成或异常，自动把精简交接卡发回主对话
           if (
             state.autoHandoff &&
             state.canMessageHost &&
             s &&
             sid &&
             (prevStatus === "running" || prevStatus === "waiting_permission") &&
-            s.status === "idle"
+            (s.status === "idle" || s.status === "error")
           ) {
             const lastAssistant = [...(s.timeline || [])].reverse().find((i) => i.kind === "assistant");
-            const handoffKey = `${sid}:${lastAssistant?.id || s.lastTurnId || s.updatedAt}`;
-            if (lastAssistant?.text && state.lastAutoHandoffKey.get(sid) !== handoffKey) {
+            const handoffKey = `${sid}:${s.status}:${lastAssistant?.id || s.lastTurnId || s.updatedAt}`;
+            if ((lastAssistant?.text || s.lastError) && state.lastAutoHandoffKey.get(sid) !== handoffKey) {
               state.lastAutoHandoffKey.set(sid, handoffKey);
               void app
                 .sendMessage({
                   role: "user",
-                  content: [{ type: "text", text: buildStructuredHandoffText(s) }],
+                  content: [{ type: "text", text: buildCompactAutoHandoffText(s) }],
                 })
-                .then(() => showToast("已自动将 Codex 结果回传给 Antigravity"))
+                .then(() => showToast(s.status === "error" ? "已自动将 Codex 异常回传给 Antigravity" : "已自动将 Codex 精简结果回传给 Antigravity"))
                 .catch(() => {});
             }
           }
@@ -2693,6 +2696,8 @@ const WORKER_STATE_LABELS = {
 const MSG_TYPE_LABELS = {
   brief: "派单",
   question: "提问",
+  escalation: "升级求助",
+  worker_done: "完成交卷",
   review: "审查",
   update: "汇报",
   handoff: "交接",
@@ -2710,6 +2715,7 @@ const DELIVERY_LABELS = {
 function resetSwarmRenderSignatures() {
   state.lastSwarmHeroSig = "";
   state.lastSwarmPermSig = "";
+  state.lastSwarmReqSig = "";
   state.lastSwarmWorkersSig = "";
   state.lastSwarmTasksSig = "";
   state.lastSwarmBoardSig = "";
@@ -2904,6 +2910,42 @@ function renderSwarmDashboard() {
     }
   }
 
+  // 2.5 待回复请求（question / escalation）与停机未报告提醒条
+  const openReqs = sw.openRequests || [];
+  const silentTasks = (sw.tasks || []).filter((t) => t.stoppedWithoutReport);
+  const reqSig = JSON.stringify([
+    openReqs.map((r) => [r.messageId, r.from, r.type, r.body]),
+    silentTasks.map((t) => [t.taskId, t.owner]),
+  ]);
+  if (el.swarmReqStrip && reqSig !== state.lastSwarmReqSig) {
+    state.lastSwarmReqSig = reqSig;
+    if (openReqs.length === 0 && silentTasks.length === 0) {
+      el.swarmReqStrip.style.display = "none";
+      el.swarmReqStrip.innerHTML = "";
+    } else {
+      el.swarmReqStrip.style.display = "flex";
+      const reqItems = openReqs.map(
+        (r) => `
+          <div class="swarm-req-item">
+            <div class="swarm-req-meta" title="${escapeHtml(r.body || "")}">
+              <strong>[@${escapeHtml(r.from)}]</strong> ${escapeHtml(MSG_TYPE_LABELS[r.type] || r.type)}：${escapeHtml(r.body || "")}
+            </div>
+            <button type="button" class="btn primary" data-swarm-reply-to="${escapeHtml(r.messageId)}" data-swarm-reply-worker="${escapeHtml(r.from)}" style="height:24px;font-size:11px;padding:0 8px">回复</button>
+          </div>`,
+      );
+      const silentItems = silentTasks.map(
+        (t) => `
+          <div class="swarm-req-item">
+            <div class="swarm-req-meta">
+              <strong>[@${escapeHtml(t.owner)}]</strong> 回合结束未调用 task_report 提交状态
+            </div>
+            <button type="button" class="btn" data-swarm-nudge-worker="${escapeHtml(t.owner)}" style="height:24px;font-size:11px;padding:0 8px">提醒汇报</button>
+          </div>`,
+      );
+      el.swarmReqStrip.innerHTML = [...reqItems, ...silentItems].join("");
+    }
+  }
+
   // 3. 左侧 Worker 状态树
   const diffByWorker = new Map((sw.worktreeDiffs || []).map((d) => [d.workerName, d]));
   const workersSig = JSON.stringify([
@@ -2994,21 +3036,23 @@ function renderSwarmDashboard() {
 
   // 4. 任务条
   const tasksSig = JSON.stringify(
-    (sw.tasks || []).map((t) => [t.taskId, t.owner, t.status, t.summary || ""]),
+    (sw.tasks || []).map((t) => [t.taskId, t.owner, t.status, Boolean(t.stoppedWithoutReport), t.summary || ""]),
   );
   if (el.swarmTasksStrip && tasksSig !== state.lastSwarmTasksSig) {
     state.lastSwarmTasksSig = tasksSig;
     el.swarmTasksStrip.innerHTML = (sw.tasks || [])
       .map((t) => {
-        const icon =
-          t.status === "done"
+        const icon = t.stoppedWithoutReport
+          ? "?"
+          : t.status === "done"
             ? "✓"
             : t.status === "in_progress"
               ? "●"
               : t.status === "blocked" || t.status === "failed"
                 ? "!"
                 : "○";
-        return `<span class="swarm-task-chip ${escapeHtml(t.status)}" title="${escapeHtml(t.summary || t.title || "")}">${icon} @${escapeHtml(t.owner)}: ${escapeHtml(t.summary || t.title || t.taskId)}</span>`;
+        const suffix = t.stoppedWithoutReport ? " (未报告)" : "";
+        return `<span class="swarm-task-chip ${escapeHtml(t.status)}${t.stoppedWithoutReport ? " silent" : ""}" title="${escapeHtml(t.evidence ? t.summary + "\n验证: " + t.evidence : t.summary || t.title || "")}">${icon} @${escapeHtml(t.owner)}${suffix}: ${escapeHtml(t.summary || t.title || t.taskId)}</span>`;
       })
       .join("");
   }
@@ -3044,7 +3088,7 @@ function renderSwarmDashboard() {
                   })
                 : "";
               return `
-                <div class="swarm-msg ${m.type === "system" ? "system" : ""}">
+                <div class="swarm-msg ${m.type === "system" ? "system" : ""}${m.priority === "actionable" ? " actionable" : ""}">
                   <div class="swarm-msg-head">
                     <span class="swarm-msg-route">#${m.seq} ${escapeHtml(fromText)} → ${escapeHtml(toText)}</span>
                     <span>${escapeHtml(typeLabel)}${deliveryLabel ? ` · ${escapeHtml(deliveryLabel)}` : ""}${timeStr ? ` · ${timeStr}` : ""}</span>
@@ -3090,11 +3134,13 @@ function renderSwarmDashboard() {
       el.swarmPostInput.placeholder =
         sw.status !== "active"
           ? "协作组未在运行，无法发送消息"
-          : selectedWorker?.activeTurnId
-            ? `@${selectedWorker.name} 工作中，发送内容将自动插话纠偏…`
-            : state.swarmPostTarget === "all"
-              ? "向全体未停止成员广播消息（不自动唤醒休眠成员）…"
-              : `向 @${state.swarmPostTarget} 发送指示（休眠时将自动唤醒）…`;
+          : state.swarmReplyTo
+            ? `回复 @${state.swarmPostTarget} 的待处理请求（发送后自动关闭提醒）…`
+            : selectedWorker?.activeTurnId
+              ? `@${selectedWorker.name} 工作中，发送内容将自动插话纠偏…`
+              : state.swarmPostTarget === "all"
+                ? "向全体未停止成员广播消息（不自动唤醒休眠成员）…"
+                : `向 @${state.swarmPostTarget} 发送指示（休眠时将自动唤醒）…`;
       if (el.swarmPostBtn) {
         el.swarmPostBtn.disabled = disabledComposer;
         el.swarmPostBtn.textContent = selectedWorker?.activeTurnId ? "插话" : "发送";
@@ -5367,6 +5413,27 @@ el.stopBtn.onclick = async () => {
 /**
  * 组装结构化交接文本（包含会话标识、隔离分支、改动文件列表与最新输出），便于 Antigravity 精准接棒。
  */
+function buildCompactAutoHandoffText(session) {
+  if (!session) return "";
+  const latest = [...(session.timeline || [])]
+    .reverse()
+    .find((i) => i.kind === "assistant")?.text || "";
+  const shortLatest = latest.replace(/\s+/g, " ").trim().slice(0, 320);
+  const files = Array.from(new Set(session.lastTurnSummary?.modifiedFiles || []));
+  const images = Array.isArray(session.lastTurnSummary?.generatedImages)
+    ? session.lastTurnSummary.generatedImages
+    : [];
+  const lines = [
+    `[Codex ${session.status === "error" ? "异常通知" : "完成通知"}] 「${session.title}」(${session.sessionId})`,
+  ];
+  if (session.lastError) lines.push(`错误: ${String(session.lastError).slice(0, 240)}`);
+  if (files.length > 0) lines.push(`改动文件: ${files.slice(0, 5).join(", ")}${files.length > 5 ? ` 等 ${files.length} 个` : ""}`);
+  if (images.length > 0) lines.push(`生成图片: ${images.slice(0, 3).map((i) => i.path || i.name).join(", ")}`);
+  if (shortLatest) lines.push(`摘要: ${shortLatest}${latest.length > 320 ? "…" : ""}`);
+  lines.push(`如需核对完整输出与验证证据，请调用 codex_get_session({ sessionId: "${session.sessionId}" })。`);
+  return lines.join("\n");
+}
+
 function buildStructuredHandoffText(session) {
   if (!session) return "";
   const latest = [...(session.timeline || [])]
@@ -5685,9 +5752,40 @@ if (el.swarmWorkersCol) {
   };
 }
 
+if (el.swarmReqStrip) {
+  el.swarmReqStrip.onclick = async (e) => {
+    const replyBtn = e.target.closest("[data-swarm-reply-to]");
+    if (replyBtn) {
+      const msgId = replyBtn.getAttribute("data-swarm-reply-to");
+      const worker = replyBtn.getAttribute("data-swarm-reply-worker");
+      if (worker) state.swarmPostTarget = worker;
+      state.swarmReplyTo = msgId || null;
+      state.lastSwarmTargetSig = "";
+      renderSwarmDashboard();
+      el.swarmPostInput?.focus();
+      return;
+    }
+    const nudgeBtn = e.target.closest("[data-swarm-nudge-worker]");
+    if (nudgeBtn && !state.swarmBusy) {
+      const worker = nudgeBtn.getAttribute("data-swarm-nudge-worker");
+      if (!worker) return;
+      await runSwarmAction(
+        "post",
+        {
+          to: worker,
+          body: "请补充调用 task_report 提交当前任务状态（done/blocked/failed）、交付摘要与验证证据。",
+          wake: true,
+        },
+        `已提醒 @${worker} 汇报任务状态`,
+      );
+    }
+  };
+}
+
 if (el.swarmTargetSelect) {
   el.swarmTargetSelect.onchange = () => {
     state.swarmPostTarget = el.swarmTargetSelect.value;
+    state.swarmReplyTo = null;
     state.lastSwarmTargetSig = "";
     renderSwarmDashboard();
   };
@@ -5699,12 +5797,19 @@ async function submitSwarmPost() {
   if (!body) return;
   const to = el.swarmTargetSelect?.value || state.swarmPostTarget || "all";
   const targetWorker = (state.activeSwarm?.workers || []).find((w) => w.name === to);
+  const replyTo = state.swarmReplyTo || undefined;
   const steerArgs =
     to !== "all" && targetWorker?.activeTurnId
       ? { steer: true, expectedTurnId: targetWorker.activeTurnId }
       : { wake: to !== "all" };
   el.swarmPostInput.value = "";
-  await runSwarmAction("post", { to, body, ...steerArgs }, `已发送给 ${to === "all" ? "全体成员" : `@${to}`}`);
+  state.swarmReplyTo = null;
+  state.lastSwarmTargetSig = "";
+  await runSwarmAction(
+    "post",
+    { to, body, ...(replyTo ? { replyTo } : {}), ...steerArgs },
+    `已发送给 ${to === "all" ? "全体成员" : `@${to}`}`,
+  );
   el.swarmPostInput?.focus();
 }
 

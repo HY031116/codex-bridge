@@ -18,6 +18,7 @@ function parseArgs(argv) {
   const sessions = [];
   const turns = new Map();
   let swarm;
+  let allBoardEvents = false;
   let autoDelegateSec = 0;
   const skipPermissions = [];
   let dataDir = path.join(PLUGIN_ROOT, ".data");
@@ -40,6 +41,8 @@ function parseArgs(argv) {
       const match = /^(swarm_[a-f0-9-]+)@(\d+)$/.exec(argv[++i]);
       if (!match) throw Error("协作组游标无效");
       swarm = { id: match[1], seq: Number(match[2]) };
+    } else if (arg === "--all-board-events") {
+      allBoardEvents = true;
     } else if (arg === "--target" || arg.startsWith("--target=")) {
       const pair = arg === "--target" ? argv[++i] : arg.slice(9);
       const split = pair?.lastIndexOf("@") ?? -1;
@@ -87,7 +90,7 @@ function parseArgs(argv) {
 
   return {
     dataDir: path.resolve(dataDir),
-    swarm, turns, autoDelegateSec,
+    swarm, allBoardEvents, turns, autoDelegateSec,
     sessions: Array.from(new Set(sessions)),
     skipPermissions: new Set(skipPermissions),
     turnId,
@@ -166,6 +169,7 @@ function buildResumeWaitCommand(opts, permIds = []) {
   ];
   if (opts.autoDelegateSec) parts.push("--auto-delegate-sec " + opts.autoDelegateSec);
   if (opts.swarm) parts.push("--swarm " + opts.swarm.id + "@" + opts.swarm.seq);
+  if (opts.allBoardEvents) parts.push("--all-board-events");
   if (opts.sessions.length === 1 && opts.turnId) {
     parts.push(`--turn "${opts.turnId}"`);
   }
@@ -176,6 +180,61 @@ function buildResumeWaitCommand(opts, permIds = []) {
     parts.push(`--skip-permission "${allSkip.join(",")}"`);
   }
   return parts.join(" ");
+}
+
+/**
+ * 安全读取 Swarm 看板新增的高优消息与未决提问摘要，唤醒时免去额外一轮查询往返。
+ */
+function buildSwarmBoardEvent(dataDir, id, sinceSeq, meta, allBoardEvents = false) {
+  const dir = path.join(dataDir, "swarms", id);
+  let board = [];
+  try {
+    const raw = fs.readFileSync(path.join(dir, "board.jsonl"), "utf-8");
+    board = raw.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+  } catch {
+    board = [];
+  }
+  const tasks = readEvent(path.join(dir, "tasks.json"));
+  const fresh = board.filter((m) => m.seq > sinceSeq && (allBoardEvents || m.priority === "actionable"));
+  const repliedIds = new Set(
+    board.filter((m) => m.from === "coordinator" && m.replyTo).map((m) => m.replyTo),
+  );
+  const openRequests = board
+    .filter((m) =>
+      m.from !== "coordinator" &&
+      (m.type === "question" || m.type === "escalation") &&
+      Array.isArray(m.to) && (m.to.includes("coordinator") || m.to.includes("all")) &&
+      !repliedIds.has(m.messageId),
+    )
+    .map((m) => ({
+      seq: m.seq,
+      messageId: m.messageId,
+      from: m.from,
+      type: m.type,
+      body: String(m.body || "").slice(0, 200),
+    }));
+  const silentStopped = Array.isArray(tasks)
+    ? tasks.filter((t) => t.stoppedWithoutReport).map((t) => `@${t.owner}`)
+    : [];
+  const nextSeq = allBoardEvents ? (meta.seq ?? sinceSeq) : (meta.coordinatorSeq ?? meta.seq ?? sinceSeq);
+  return {
+    sessionId: id,
+    status: "board_update",
+    seq: nextSeq,
+    boardSeq: meta.seq ?? nextSeq,
+    title: meta.title || "协作组更新",
+    alert: meta.alert || null,
+    readyToFinish: Boolean(meta.readyToFinish),
+    openRequests,
+    silentStopped,
+    items: fresh.slice(-6).map((m) => ({
+      seq: m.seq,
+      messageId: m.messageId,
+      from: m.from,
+      type: m.type,
+      body: String(m.body || "").slice(0, 240),
+    })),
+  };
 }
 
 /**
@@ -190,6 +249,34 @@ function formatEventReport(events, timedOut = false, opts = null) {
   for (const evt of events) {
     if (!evt) continue;
     const lines = [];
+    if (evt.status === "board_update") {
+      lines.push(
+        `[Swarm 协调者通知] ${evt.title || evt.sessionId} (${evt.sessionId}) | 游标: ${evt.seq}${evt.readyToFinish ? " | 状态: 全部完成待收尾" : ""}`,
+      );
+      if (evt.alert) lines.push(`告警: ${evt.alert}`);
+      if (evt.silentStopped?.length) {
+        lines.push(`停机未报告: ${evt.silentStopped.join("、")}（请核查其最后输出或要求补交 task_report）`);
+      }
+      if (evt.openRequests?.length) {
+        lines.push("待回复请求（用 codex_swarm_post 传 replyTo 关闭并唤醒）:");
+        for (const r of evt.openRequests.slice(0, 5)) {
+          lines.push(`- [${r.type}] @${r.from} replyTo=${r.messageId}: ${r.body}`);
+        }
+      }
+      if (evt.items?.length) {
+        lines.push("新增关键动态:");
+        for (const m of evt.items) {
+          lines.push(`- #${m.seq} [${m.type || "update"}] @${m.from}: ${m.body}`);
+        }
+      } else {
+        lines.push("看板已更新，可用 codex_swarm_snapshot 读取增量消息。");
+      }
+      lines.push(
+        `处理后可用 codex_swarm_snapshot({ swarmId: "${evt.sessionId}", ackCoordinatorSeq: ${evt.seq} }) 确认已读并按需调用 codex_swarm_wait 续听。`,
+      );
+      blocks.push(lines.join("\n"));
+      continue;
+    }
     lines.push(
       `[Codex 通知] 会话 ${evt.title || evt.sessionId} (${evt.sessionId}) | 状态: ${evt.status}${evt.turnId ? ` | 回合: ${evt.turnId}` : ""}`,
     );
@@ -371,8 +458,11 @@ function check() {
     if (opts.swarm) {
       const { id, seq } = opts.swarm;
       const meta = readEvent(path.join(opts.dataDir, "swarms", id, "swarm.json"));
-      if (meta?.swarmId === id && meta.seq > seq) {
-        finish([{ sessionId: id, status: "board_update", seq: meta.seq, title: "看板已更新，请查询增量消息" }]);
+      const currentCursor = opts.allBoardEvents
+        ? meta?.seq
+        : (Number.isInteger(meta?.coordinatorSeq) ? meta.coordinatorSeq : meta?.seq);
+      if (meta?.swarmId === id && currentCursor > seq) {
+        finish([buildSwarmBoardEvent(opts.dataDir, id, seq, meta, opts.allBoardEvents)], false);
         return;
       }
     }

@@ -1263,11 +1263,17 @@ export class CodexAcpBridge {
     const live = await this.ensureLiveSession(w.sessionId);
     if (live.activeTurn || live.modes?.currentModeId !== modeId) throw Error("会话忙或权限模式不符");
     w.modelId ??= live.models?.currentModelId ?? null;
+    const task = s.tasks.find((t) => t.owner === w.name);
+    const downstream = s.tasks
+      .filter((t) => Array.isArray(t.dependsOn) && task && t.dependsOn.includes(task.taskId))
+      .map((t) => "@" + t.owner);
+    const roster = s.workers.map((worker) => "@" + worker.name + (worker.role && worker.role !== worker.name ? `(${worker.role})` : "")).join("、");
     const prompt = [
-      "目标：" + s.goal, "你的身份：@" + w.name + "（" + w.role + "），工作区：" + modeId,
-      "成员：" + s.workers.map(worker => "@" + worker.name).join("、"),
-      "使用 swarm_board 的 board_read 查收消息，board_post 联系成员或 coordinator。",
-      "用 task_report 报告状态和证据。等待时调用 worker_wait 后结束本回合，不要轮询。",
+      "目标：" + s.goal,
+      "你的身份：@" + w.name + "（" + w.role + "），工作区：" + modeId + (w.worktree?.branch ? "，分支：" + w.worktree.branch : ""),
+      "成员：" + roster + (task?.dependsOn?.length ? " | 上游依赖：" + task.dependsOn.join("、") : "") + (downstream.length ? " | 下游等待：" + downstream.join("、") : ""),
+      "协作协议：用 board_read 查收消息，有决策歧义用 board_post(to:\"coordinator\", type:\"question\")，遇阻塞/越权用 type:\"escalation\"。",
+      "交付协议：完成后务必调用 task_report(status:\"done\", summary, evidence) 交卷并自动唤醒下游；等待答复或上游时调用 worker_wait 后结束本回合，不要轮询。",
       text,
     ].join("\n");
     return this.sendPrompt({ sessionId: w.sessionId, prompt, wait: false, author: "model" });

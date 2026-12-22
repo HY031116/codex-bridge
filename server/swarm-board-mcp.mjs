@@ -52,18 +52,22 @@ export class SwarmBoardMcpServer {
         return {structuredContent:result,content:[{type:"text",text:JSON.stringify(result)}]};
       });
     const text = z.string().trim().min(1).max(8000);
-    tool("board_post","向成员、coordinator 或 all 发消息",{
-      to:z.union([text,z.array(text).min(1)]), body:text, type:z.enum(["question","review","update","handoff"]).optional(),
+    tool("board_post","向成员、coordinator 或 all 发消息；有歧义用 question，阻塞或越权求助用 escalation，跨成员移交用 handoff",{
+      to:z.union([text,z.array(text).min(1)]), body:text,
+      type:z.enum(["question","escalation","review","update","handoff"]).optional(),
       taskId:text.optional(), replyTo:text.optional(), wake:z.boolean().optional(),
     },args=>m.post(id,args,name));
     tool("board_read","读取收件箱并推进游标",{
       unreadOnly:z.boolean().optional(),limit:z.number().int().min(1).max(100).optional(),
     },args=>m.inbox(id,name,args));
     tool("board_ack","确认已读序号",{upToSeq:z.number().int().nonnegative()},args=>m.inbox(id,name,args));
-    tool("task_report","报告自己的任务状态与证据",{
-      taskId:text.optional(),status:z.enum(["in_progress","blocked","done","failed"]),summary:text,
+    tool("task_report","报告任务状态、交付摘要与验证证据（done 以 worker_done 通知协调者并解锁下游，blocked 升级提醒协调者）",{
+      taskId:text.optional(),status:z.enum(["in_progress","blocked","done","failed"]),
+      summary:text,evidence:text.optional(),nextStep:text.optional(),
     },args=>m.report(id,name,args));
-    tool("worker_wait","声明等待，调用后结束当前回合",{summary:text.optional()},args=>m.report(id,name,args));
+    tool("worker_wait","显式声明等待后续指令或上游依赖，避免被误判为未报告停机；调用后结束当前回合",{
+      summary:text.optional(),
+    },args=>m.reportWait(id,name,args));
     res.once("close", () => void server.close().catch(() => {}));
     await server.connect(transport);
     await transport.handleRequest(req,res);
