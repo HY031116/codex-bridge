@@ -265,6 +265,7 @@ const state = {
   openDetailKeys: new Set(),
   closedDefaultDetailKeys: new Set(),
   pendingImages: [],
+  draftBySession: new Map(),
   imageDataCache: new Map(),
   pendingImageRequests: new Map(),
   hasUnreadBelow: false,
@@ -706,22 +707,45 @@ function renderMarkdownLite(text) {
   return html || "<p></p>";
 }
 
+function computeDiffStats(diffItem) {
+  const countLines = (text) => (text ? String(text).split(/\r?\n/).length : 0);
+  return {
+    added: countLines(diffItem?.newText),
+    removed: countLines(diffItem?.oldText),
+  };
+}
+
 function renderDiffText(diffItem) {
+  const { added, removed } = computeDiffStats(diffItem);
   const lines = [];
-  if (diffItem.path) {
-    lines.push(`<span class="diff-line-hdr">--- ${escapeHtml(diffItem.path)}</span>`);
-  }
+  const rawCopyLines = [];
   if (diffItem.oldText) {
     for (const l of String(diffItem.oldText).split("\n")) {
       lines.push(`<span class="diff-line-del">- ${escapeHtml(l)}</span>`);
+      rawCopyLines.push(`- ${l}`);
     }
   }
   if (diffItem.newText) {
     for (const l of String(diffItem.newText).split("\n")) {
       lines.push(`<span class="diff-line-add">+ ${escapeHtml(l)}</span>`);
+      rawCopyLines.push(`+ ${l}`);
     }
   }
-  return lines.join("");
+  const copyId = registerCopyText(rawCopyLines.join("\n"));
+  const filePath = diffItem.path || "未命名文件";
+  return `
+    <div class="diff-card">
+      <div class="diff-card-head">
+        <span class="diff-card-path" title="${escapeHtml(filePath)}">${escapeHtml(folderBaseName(filePath))}</span>
+        <span class="diff-card-stats">
+          ${added ? `<span class="file-stat-add">+${added}</span>` : ""}
+          ${removed ? `<span class="file-stat-del">-${removed}</span>` : ""}
+          <button type="button" class="mini-btn" data-copy-id="${copyId}">复制</button>
+        </span>
+      </div>
+      <div class="diff-card-body">${lines.join("") || `<span class="hint" style="padding:4px 8px;display:block">无文本差异</span>`}</div>
+    </div>
+  `;
 }
 
 function flattenConfigOptions(opt) {
@@ -1601,11 +1625,15 @@ function renderHeaderAndControls() {
   el.attachCtxBtn.disabled = isDraft;
 
   if (!isDraft && s?.usage?.used != null && s?.usage?.size) {
-    const pct = Math.round((s.usage.used / s.usage.size) * 100);
-    el.usageText.textContent = `${pct}%`;
-    el.usageText.title = `上下文占用 ${s.usage.used.toLocaleString()} / ${s.usage.size.toLocaleString()} tokens`;
+    const pct = Math.max(0, Math.min(100, Math.round((s.usage.used / s.usage.size) * 100)));
+    const circ = 2 * Math.PI * 4.5;
+    const offset = circ * (1 - pct / 100);
+    const toneCls = pct >= 90 ? "err" : pct >= 75 ? "warn" : "";
+    const costVal = s.usage.cost?.amount != null ? ` · 预估 ${s.usage.cost.currency || "$"}${s.usage.cost.amount}` : "";
+    el.usageText.innerHTML = `<span class="usage-pill ${toneCls}"><svg class="usage-ring" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.6"></circle><circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" stroke-linecap="round"></circle></svg><span>${pct}%</span></span>`;
+    el.usageText.title = `上下文占用 ${s.usage.used.toLocaleString()} / ${s.usage.size.toLocaleString()} tokens (${pct}%)${costVal}`;
   } else {
-    el.usageText.textContent = "";
+    el.usageText.innerHTML = "";
     el.usageText.title = "";
   }
 
@@ -1724,21 +1752,29 @@ function isTimelineTextSelected() {
 }
 
 function collectTurnModifiedFiles(items, beforeIdx) {
-  const files = new Set();
+  const statsByPath = new Map();
   for (let i = beforeIdx - 1; i >= 0; i--) {
     const prev = items[i];
     if (!prev || prev.kind === "user" || prev.kind === "assistant") break;
     if (prev.kind !== "tool_call") continue;
     for (const c of prev.content || []) {
-      if (c?.type === "diff" && c.path) files.add(c.path);
+      if (c?.type === "diff" && c.path) {
+        const cur = statsByPath.get(c.path) || { path: c.path, added: 0, removed: 0 };
+        const st = computeDiffStats(c);
+        cur.added += st.added;
+        cur.removed += st.removed;
+        statsByPath.set(c.path, cur);
+      }
     }
     if (prev.toolKind === "edit" || prev.toolKind === "delete" || prev.toolKind === "move") {
       for (const loc of prev.locations || []) {
-        if (loc?.path) files.add(loc.path);
+        if (loc?.path && !statsByPath.has(loc.path)) {
+          statsByPath.set(loc.path, { path: loc.path, added: 0, removed: 0 });
+        }
       }
     }
   }
-  return Array.from(files);
+  return Array.from(statsByPath.values());
 }
 
 function isReadOnlyViewImageToolUi(item) {
@@ -1829,23 +1865,96 @@ function renderSingleActivityItem(item, chevronSvg) {
     if (str.length <= 12000) return str;
     return `${str.slice(0, 8000)}\n\n... [中间已省略 ${(str.length - 11000).toLocaleString()} 字以保持流畅] ...\n\n${str.slice(-3000)}`;
   };
+  const rawObj = item.rawInput && typeof item.rawInput === "object" && !Array.isArray(item.rawInput)
+    ? item.rawInput
+    : null;
+  const cmdStr =
+    typeof rawObj?.command === "string"
+      ? rawObj.command
+      : typeof rawObj?.cmd === "string"
+        ? rawObj.cmd
+        : Array.isArray(rawObj?.command)
+          ? rawObj.command.join(" ")
+          : "";
+  const isExecuteTool = item.toolKind === "execute" || Boolean(cmdStr) || typeof item.terminalOutput === "string";
+  const isMcpTool = Boolean(rawObj?.server && rawObj?.tool);
+  const isSearchTool = item.toolKind === "search" && (rawObj?.query || rawObj?.action?.url);
+  const hasDiff = (item.content || []).some((c) => c?.type === "diff");
+  const hasExitCode = typeof item.exitCode === "number";
+
   const parts = [];
-  if (item.rawInput) {
-    parts.push(
-      escapeHtml(
-        trimToolText(
-          typeof item.rawInput === "string"
-            ? item.rawInput
-            : JSON.stringify(item.rawInput, null, 2),
-        ),
-      ),
-    );
+  if (isExecuteTool && (cmdStr || item.terminalOutput || hasExitCode)) {
+    const cmdText = cmdStr || item.title || "command";
+    const textChunks = (item.content || [])
+      .filter((c) => c?.type === "text" && c.text)
+      .map((c) => c.text)
+      .join("\n");
+    const outText = item.terminalOutput || textChunks || (typeof item.rawOutput === "string" ? item.rawOutput : "");
+    const copyCmdId = registerCopyText(cmdText);
+    const exitBadge = hasExitCode
+      ? `<span class="term-exit ${item.exitCode === 0 ? "ok" : "err"}">exit ${item.exitCode}</span>`
+      : item.status === "failed"
+        ? `<span class="term-exit err">失败</span>`
+        : "";
+    parts.push(`
+      <div class="term-card">
+        <div class="term-card-head">
+          <span class="term-cmd" title="${escapeHtml(cmdText)}"><span class="term-cmd-prompt">$</span>${escapeHtml(cmdText)}</span>
+          <span class="term-card-right">${exitBadge}<button type="button" class="mini-btn" data-copy-id="${copyCmdId}">复制</button></span>
+        </div>
+        ${rawObj?.cwd ? `<div class="term-cwd">${escapeHtml(rawObj.cwd)}</div>` : ""}
+        ${outText ? `<pre class="term-output">${escapeHtml(trimToolText(outText))}</pre>` : `<div class="hint" style="padding:6px 9px">${item.status === "completed" ? "无输出" : "正在执行…"}</div>`}
+      </div>
+    `);
+    for (const c of item.content || []) {
+      if (c?.type === "image") parts.push(renderImageCardHtml(c, { compact: true }));
+      else if (c?.type === "diff") parts.push(renderDiffText(c));
+    }
+  } else {
+    if (isMcpTool) {
+      parts.push(`<div class="native-meta-head"><span class="native-tag accent">MCP ${escapeHtml(rawObj.server)} / ${escapeHtml(rawObj.tool)}</span>${item.mcpProgress ? `<span class="hint">${escapeHtml(item.mcpProgress)}</span>` : ""}</div>`);
+      if (rawObj.arguments && Object.keys(rawObj.arguments).length > 0) {
+        parts.push(`<pre class="term-output">${escapeHtml(trimToolText(JSON.stringify(rawObj.arguments, null, 2)))}</pre>`);
+      }
+    } else if (isSearchTool) {
+      const target = rawObj.query || rawObj.action?.url || "";
+      parts.push(`<div class="native-meta-head"><span class="native-tag accent">搜索</span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis">${escapeHtml(target)}</span></div>`);
+    } else if (item.rawInput && !hasDiff) {
+      parts.push(
+        `<pre class="term-output">${escapeHtml(
+          trimToolText(
+            typeof item.rawInput === "string"
+              ? item.rawInput
+              : JSON.stringify(item.rawInput, null, 2),
+          ),
+        )}</pre>`,
+      );
+    }
+    for (const c of item.content || []) {
+      if (c.type === "diff") parts.push(renderDiffText(c));
+      else if (c.type === "text") parts.push(`<pre class="term-output">${escapeHtml(trimToolText(c.text))}</pre>`);
+      else if (c.type === "image") parts.push(renderImageCardHtml(c, { compact: true }));
+      else if (c.type === "terminal") continue;
+      else parts.push(`<pre class="term-output">${escapeHtml(trimToolText(JSON.stringify(c)))}</pre>`);
+    }
   }
-  for (const c of item.content || []) {
-    if (c.type === "diff") parts.push(renderDiffText(c));
-    else if (c.type === "text") parts.push(escapeHtml(trimToolText(c.text)));
-    else if (c.type === "image") parts.push(renderImageCardHtml(c, { compact: true }));
-    else parts.push(escapeHtml(trimToolText(JSON.stringify(c))));
+
+  let titleSuffix = "";
+  if (hasDiff) {
+    let added = 0;
+    let removed = 0;
+    for (const c of item.content || []) {
+      if (c?.type === "diff") {
+        const st = computeDiffStats(c);
+        added += st.added;
+        removed += st.removed;
+      }
+    }
+    if (added || removed) {
+      titleSuffix = ` <span class="file-stat-add">+${added}</span> <span class="file-stat-del">-${removed}</span>`;
+    }
+  } else if (hasExitCode && item.exitCode !== 0) {
+    titleSuffix = ` <span class="term-exit err">exit ${item.exitCode}</span>`;
   }
   const kindTag = TOOL_KIND_LABELS[item.toolKind] || "";
   const prefix = kindTag ? `[${kindTag}] ` : "";
@@ -1855,7 +1964,7 @@ function renderSingleActivityItem(item, chevronSvg) {
         ${chevronSvg}
         <span class="act-dot ${escapeHtml(item.status || "pending")}"></span>
         ${toolKindIconSvg(item.toolKind)}
-        <span class="act-title">${escapeHtml(prefix + item.title)}</span>
+        <span class="act-title">${escapeHtml(prefix + item.title)}${titleSuffix}</span>
       </summary>
       <div class="activity-body">${fileRow}${parts.join("\n\n") || "无输出"}</div>
     </details>
@@ -1864,6 +1973,9 @@ function renderSingleActivityItem(item, chevronSvg) {
 
 function summarizeActivityGroup(groupItems) {
   const counts = { read: 0, edit: 0, execute: 0, search: 0, thought: 0, other: 0 };
+  let totalAdded = 0;
+  let totalRemoved = 0;
+  let failedCount = 0;
   let activeTitle = "";
   let hasFailed = false;
   let isActive = false;
@@ -1884,7 +1996,18 @@ function summarizeActivityGroup(groupItems) {
     else if (k === "search") counts.search += 1;
     else counts.other += 1;
 
-    if (item.status === "failed") hasFailed = true;
+    for (const c of item.content || []) {
+      if (c?.type === "diff") {
+        const st = computeDiffStats(c);
+        totalAdded += st.added;
+        totalRemoved += st.removed;
+      }
+    }
+
+    if (item.status === "failed" || (typeof item.exitCode === "number" && item.exitCode !== 0)) {
+      hasFailed = true;
+      failedCount += 1;
+    }
     if (item.status === "running" || item.status === "in_progress" || item.status === "pending") {
       isActive = true;
       activeTitle = `${TOOL_KIND_LABELS[k] ? `[${TOOL_KIND_LABELS[k]}] ` : ""}${item.title || "处理中"}`;
@@ -1893,11 +2016,14 @@ function summarizeActivityGroup(groupItems) {
 
   const statParts = [];
   if (counts.read > 0) statParts.push(`读 ${counts.read}`);
-  if (counts.edit > 0) statParts.push(`改 ${counts.edit}`);
+  if (counts.edit > 0) {
+    statParts.push(totalAdded || totalRemoved ? `改 ${counts.edit} (+${totalAdded}/-${totalRemoved})` : `改 ${counts.edit}`);
+  }
   if (counts.execute > 0) statParts.push(`终端 ${counts.execute}`);
   if (counts.search > 0) statParts.push(`搜 ${counts.search}`);
   if (counts.other > 0) statParts.push(`工具 ${counts.other}`);
   if (counts.thought > 0) statParts.push(`思考 ${counts.thought}`);
+  if (failedCount > 0) statParts.push(`失败 ${failedCount}`);
 
   const label = isActive
     ? `进行中 (${groupItems.length} 步) · ${activeTitle || statParts.join(" / ")}`
@@ -1989,6 +2115,9 @@ function renderTimeline() {
       i.text?.length || 0,
       i.content?.length || 0,
       Array.isArray(i.content) ? i.content.filter((c) => c?.type === "image").map((c) => c.imageId || c.path || "").join(",") : "",
+      i.terminalOutput?.length || 0,
+      i.exitCode ?? "",
+      i.removed ? 1 : 0,
       i.entries?.length || 0,
       i.images?.length || 0,
     ]),
@@ -2065,6 +2194,7 @@ function renderTimeline() {
       const metaParts = [];
       if (isModel) metaParts.push(`<span class="tag-model">Antigravity</span>`);
       if (item.steering) metaParts.push(`<span>插话</span>`);
+      const userCopyId = registerCopyText(item.text || "");
       const imgsHtml =
         Array.isArray(item.images) && item.images.length > 0
           ? `<div class="user-images">${item.images
@@ -2078,6 +2208,7 @@ function renderTimeline() {
         <div class="user-turn">
           ${metaParts.length ? `<div class="user-meta">${metaParts.join(" · ")}</div>` : ""}
           <div class="${cls}">${imgsHtml}${renderMarkdownLite(item.text)}</div>
+          ${item.text ? `<div class="user-actions"><button type="button" class="mini-icon-btn" data-copy-id="${userCopyId}" title="复制">${copySvg}</button><button type="button" class="mini-btn" data-edit-prompt="${userCopyId}" title="回填到输入框修改重发">编辑重发</button></div>` : ""}
         </div>
       `);
       continue;
@@ -2092,10 +2223,13 @@ function renderTimeline() {
       const filesCardHtml =
         !item.streaming && modifiedFiles.length > 0
           ? `<div class="turn-files-card"><span class="turn-files-label">本轮改动 (${modifiedFiles.length})</span>${modifiedFiles
-              .map(
-                (p) =>
-                  `<button type="button" class="file-chip" data-open-file="${escapeHtml(p)}" title="${state.canMessageHost ? "在 Antigravity 中打开文件" : "复制文件路径"}">${escapeHtml(folderBaseName(p))}</button>`,
-              )
+              .map((f) => {
+                const statHtml =
+                  f.added || f.removed
+                    ? ` ${f.added ? `<span class="file-stat-add">+${f.added}</span>` : ""}${f.removed ? ` <span class="file-stat-del">-${f.removed}</span>` : ""}`
+                    : "";
+                return `<button type="button" class="file-chip" data-open-file="${escapeHtml(f.path)}" title="${state.canMessageHost ? "在 Antigravity 中打开文件" : "复制文件路径"}">${escapeHtml(folderBaseName(f.path))}${statHtml}</button>`;
+              })
               .join("")}</div>`
           : "";
       const bodyHtml = item.text
@@ -2117,23 +2251,77 @@ function renderTimeline() {
     }
 
     if (item.kind === "plan") {
+      if (item.removed) continue;
       const pKey = `plan:${item.id}`;
       const isPlanOpen = state.openDetailKeys.has(pKey) || !state.closedDefaultDetailKeys.has(pKey);
-      const entries = (item.entries || [])
-        .map((e) => {
-          const mark = e.status === "completed" ? "✓" : e.status === "in_progress" ? "●" : "○";
-          return `<div>${mark} ${escapeHtml(e.content)}</div>`;
-        })
-        .join("");
+      const isMdPlan = item.planType === "markdown" && item.text;
+      const list = Array.isArray(item.entries) ? item.entries : [];
+      const doneCount = list.filter((e) => e.status === "completed").length;
+      const pct = list.length > 0 ? Math.round((doneCount / list.length) * 100) : 0;
+      const bodyHtml = isMdPlan
+        ? `<div class="assistant-body" style="font-size:12.5px">${renderMarkdownLite(item.text)}</div>`
+        : `${list.length > 0 ? `<div class="plan-progress"><div class="plan-progress-fill ${doneCount === list.length ? "done" : ""}" style="width:${pct}%"></div></div>` : ""}${list
+            .map((e) => {
+              const mark = e.status === "completed" ? "✓" : e.status === "in_progress" ? "●" : "○";
+              const stCls = e.status === "completed" ? "completed" : e.status === "in_progress" ? "in_progress" : "";
+              return `<div class="plan-entry ${stCls}"><span class="plan-mark">${mark}</span><span>${escapeHtml(e.content)}</span></div>`;
+            })
+            .join("")}`;
+      const titleText = isMdPlan ? "执行计划" : `执行计划 (${doneCount}/${list.length})`;
       renderedChunks.push(`
-        <details class="activity-row" data-detail-key="${escapeHtml(pKey)}" data-default-open="1" ${isPlanOpen ? "open" : ""}>
+        <details class="activity-row plan-card" data-detail-key="${escapeHtml(pKey)}" data-default-open="1" ${isPlanOpen ? "open" : ""}>
           <summary>
             ${chevronSvg}
-            <span class="act-dot running"></span>
-            <span class="act-title">执行计划 (${(item.entries || []).length})</span>
+            <span class="act-dot ${!isMdPlan && list.length > 0 && doneCount === list.length ? "completed" : "running"}"></span>
+            <span class="act-title">${escapeHtml(titleText)}</span>
           </summary>
-          <div class="activity-body">${entries}</div>
+          <div style="margin-top:6px">${bodyHtml}</div>
         </details>
+      `);
+      continue;
+    }
+
+    if (item.kind === "compaction") {
+      const label =
+        item.status === "in_progress"
+          ? "正在自动压缩上下文…"
+          : item.status === "failed"
+            ? `上下文压缩失败${item.error ? `：${item.error}` : ""}`
+            : "已自动压缩上下文以释放窗口";
+      renderedChunks.push(`<div class="compaction-divider ${item.status === "failed" ? "err" : ""}">${escapeHtml(label)}</div>`);
+      continue;
+    }
+
+    if (item.kind === "notice") {
+      renderedChunks.push(`<div class="notice-banner ${escapeHtml(item.level || "info")}">${escapeHtml(item.text || "")}</div>`);
+      continue;
+    }
+
+    if (item.kind === "subagent") {
+      const sa = item.subagent || {};
+      renderedChunks.push(`
+        <div class="native-meta-card">
+          <div class="native-meta-head">
+            <span>子代理：${escapeHtml(item.text || sa.title || sa.sessionId || "subagent")}</span>
+            ${sa.status ? `<span class="native-tag accent">${escapeHtml(sa.status)}</span>` : ""}
+          </div>
+          ${sa.sessionId ? `<span class="hint">会话 ID: ${escapeHtml(sa.sessionId)}</span>` : ""}
+        </div>
+      `);
+      continue;
+    }
+
+    if (item.kind === "session_message") {
+      const fromId = item.senderSessionId ? folderBaseName(item.senderSessionId).slice(-12) : "其他会话";
+      const toId = item.recipientSessionId ? folderBaseName(item.recipientSessionId).slice(-12) : "当前会话";
+      renderedChunks.push(`
+        <div class="native-meta-card">
+          <div class="native-meta-head">
+            <span class="native-tag">跨会话消息</span>
+            <span class="hint">${escapeHtml(fromId)} → ${escapeHtml(toId)}</span>
+          </div>
+          <div>${renderMarkdownLite(item.text || "")}</div>
+        </div>
       `);
     }
   }
@@ -3670,7 +3858,26 @@ function selectDraftProject(cwd, manual = true) {
   render();
 }
 
+function getCurrentDraftKey() {
+  return state.draftingNew || !state.activeSessionId ? "__draft__" : state.activeSessionId;
+}
+
+function saveCurrentPromptDraft() {
+  if (!el.promptInput) return;
+  const key = getCurrentDraftKey();
+  const val = el.promptInput.value;
+  if (val) state.draftBySession.set(key, val);
+  else state.draftBySession.delete(key);
+}
+
+function restorePromptDraft(key) {
+  if (!el.promptInput) return;
+  el.promptInput.value = state.draftBySession.get(key) || "";
+  autoResizePrompt();
+}
+
 function startNewDraft(cwd = state.defaultCwd, manual = false) {
+  saveCurrentPromptDraft();
   state.userPickedCwd = manual;
   state.draftingNew = true;
   state.activeSwarmId = null;
@@ -3687,6 +3894,7 @@ function startNewDraft(cwd = state.defaultCwd, manual = false) {
   setConfigOpen(false);
   closeMobileSidebar();
   render();
+  restorePromptDraft("__draft__");
   el.promptInput.focus();
 }
 
@@ -3827,6 +4035,7 @@ function getSlashCommands() {
     return dynamic.map((c) => ({
       name: c.name,
       description: c.description || "",
+      inputHint: c.input?.hint || c.inputHint || "",
     }));
   }
   return FALLBACK_SLASH_COMMANDS;
@@ -3849,10 +4058,12 @@ function openSlashPopover(anchorEl, filterQuery = "") {
 
   const items = list.map((c) => ({
     value: `/${c.name}`,
-    label: `/${c.name}`,
+    label: `/${c.name}${c.inputHint ? ` <${c.inputHint}>` : ""}`,
     sub: c.description,
     onSelect: () => {
       el.promptInput.value = `/${c.name} `;
+      autoResizePrompt();
+      saveCurrentPromptDraft();
       el.promptInput.focus();
     },
   }));
@@ -4369,6 +4580,7 @@ el.sidebarList.onclick = async (e) => {
   if (selectBtn) {
     const sessionId = selectBtn.getAttribute("data-select-session");
     if (!sessionId) return;
+    saveCurrentPromptDraft();
     state.activeSwarmId = null;
     state.swarmDrillSessionId = null;
     state.draftingNew = false;
@@ -4382,6 +4594,7 @@ el.sidebarList.onclick = async (e) => {
     closeMobileSidebar();
     renderSidebar();
     renderTimeline();
+    restorePromptDraft(sessionId);
     try {
       await fetchSnapshot(sessionId, { hydrate: true });
     } finally {
@@ -5064,6 +5277,19 @@ el.timeline.onclick = async (e) => {
     return;
   }
 
+  const editPromptBtn = e.target.closest("[data-edit-prompt]");
+  if (editPromptBtn) {
+    const raw = copyStore.get(editPromptBtn.getAttribute("data-edit-prompt")) ?? "";
+    if (raw) {
+      el.promptInput.value = raw;
+      autoResizePrompt();
+      saveCurrentPromptDraft();
+      el.promptInput.focus();
+      showToast("已回填到输入框，修改后可直接重发");
+    }
+    return;
+  }
+
   const starter = e.target.closest("[data-starter]");
   if (starter) {
     el.promptInput.value = starter.getAttribute("data-starter") || "";
@@ -5243,6 +5469,7 @@ if (el.composerBox) {
 
 el.promptInput.oninput = () => {
   autoResizePrompt();
+  saveCurrentPromptDraft();
   const val = el.promptInput.value;
   if (val.startsWith("/") && !val.includes(" ") && !val.includes("\n")) {
     state.slashHighlightIdx = 0;
@@ -5269,6 +5496,7 @@ async function submitPrompt(overrideText, overrideImages = null) {
   state.submittingPrompt = true;
   closePopover();
   if (typeof overrideText !== "string") {
+    state.draftBySession.delete(getCurrentDraftKey());
     el.promptInput.value = "";
     autoResizePrompt();
   }
@@ -5692,12 +5920,14 @@ if (el.swarmWorkersCol) {
     if (drillBtn) {
       const sid = drillBtn.getAttribute("data-swarm-drill");
       if (!sid) return;
+      saveCurrentPromptDraft();
       state.swarmDrillSessionId = sid;
       state.draftingNew = false;
       state.activeSessionId = sid;
       state.loadingSessionId = state.session?.sessionId === sid ? null : sid;
       state.lastRenderedSignature = "";
       render();
+      restorePromptDraft(sid);
       try {
         await fetchSnapshot(sid, { hydrate: true });
       } finally {

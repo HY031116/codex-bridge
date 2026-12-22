@@ -134,6 +134,28 @@ function isReadOnlyViewImageTool(item) {
 /**
  * 裁剪工具原始输出中过大的 base64 图片负载，防止事件与快照膨胀。
  */
+function applyToolCallMeta(target, meta) {
+  if (!target || !meta || typeof meta !== "object") return;
+  const maxLen = 16000;
+  const clipTail = (str) => (str.length > maxLen ? `... [前段已省略]\n${str.slice(-maxLen)}` : str);
+  if (typeof meta.terminal_output_delta?.data === "string") {
+    target.terminalOutput = clipTail(`${target.terminalOutput || ""}${meta.terminal_output_delta.data}`);
+  } else if (typeof meta.terminal_output?.data === "string") {
+    target.terminalOutput = clipTail(meta.terminal_output.data);
+  }
+  if (typeof meta.mcp_output_delta?.data === "string" && meta.mcp_output_delta.data.trim()) {
+    target.mcpProgress = meta.mcp_output_delta.data.trim().slice(0, 500);
+  }
+  if (meta.terminal_exit && typeof meta.terminal_exit === "object") {
+    if (typeof meta.terminal_exit.exit_code === "number") {
+      target.exitCode = meta.terminal_exit.exit_code;
+    } else if (meta.terminal_exit.exit_code === null) {
+      target.exitCode = null;
+    }
+    if (meta.terminal_exit.signal != null) target.signal = meta.terminal_exit.signal;
+  }
+}
+
 function sanitizeToolRawOutput(rawOutput, hasExtractedImage = false) {
   if (!rawOutput || typeof rawOutput !== "object" || Array.isArray(rawOutput)) {
     if (typeof rawOutput === "string" && rawOutput.length > 16000) {
@@ -2612,7 +2634,7 @@ export class CodexAcpBridge {
           update.rawOutput,
           update.toolCallId,
         );
-        session.timeline.push({
+        const entry = {
           ...revision,
           id: `tool_${update.toolCallId}`,
           toolCallId: update.toolCallId,
@@ -2626,7 +2648,9 @@ export class CodexAcpBridge {
           rawOutput: normalizedPayload.rawOutput,
           createdAt: Date.now(),
           updatedAt: Date.now(),
-        });
+        };
+        applyToolCallMeta(entry, update._meta);
+        session.timeline.push(entry);
         break;
       }
       case "tool_call_update": {
@@ -2654,6 +2678,7 @@ export class CodexAcpBridge {
               existing.rawOutput = normalizedPayload.rawOutput;
             }
           }
+          applyToolCallMeta(existing, update._meta);
           existing.updatedAt = Date.now();
         } else {
           const normalizedPayload = this._normalizeToolCallPayload(
@@ -2662,7 +2687,7 @@ export class CodexAcpBridge {
             update.rawOutput,
             update.toolCallId,
           );
-          session.timeline.push({
+          const entry = {
             ...revision,
             id: `tool_${update.toolCallId}`,
             toolCallId: update.toolCallId,
@@ -2676,27 +2701,122 @@ export class CodexAcpBridge {
             rawOutput: normalizedPayload.rawOutput,
             createdAt: Date.now(),
             updatedAt: Date.now(),
-          });
+          };
+          applyToolCallMeta(entry, update._meta);
+          session.timeline.push(entry);
         }
         break;
       }
       case "plan": {
         this._finalizeStreaming(session);
-        const existingPlan = session.timeline.find((i) => i.kind === "plan" && i.streaming);
+        const existingPlan = session.timeline.findLast((i) => i.kind === "plan" && i.streaming);
         if (existingPlan) {
           Object.assign(existingPlan, revision);
           existingPlan.entries = update.entries ?? [];
+          existingPlan.planType = "items";
           existingPlan.updatedAt = Date.now();
         } else {
           session.timeline.push({
             ...revision,
             id: `item_${++this.itemSeq}`,
             kind: "plan",
+            planType: "items",
             entries: update.entries ?? [],
             streaming: true,
             createdAt: Date.now(),
             updatedAt: Date.now(),
           });
+        }
+        break;
+      }
+      case "plan_update": {
+        this._finalizeStreaming(session);
+        const p = update.plan || {};
+        const planId = p.planId || "default";
+        const existingPlan = session.timeline.findLast((i) => i.kind === "plan" && i.planId === planId);
+        if (existingPlan) {
+          Object.assign(existingPlan, revision);
+          existingPlan.planType = p.type || existingPlan.planType || "items";
+          if (Array.isArray(p.entries)) existingPlan.entries = p.entries;
+          if (typeof p.content === "string") existingPlan.text = p.content;
+          existingPlan.removed = false;
+          existingPlan.updatedAt = Date.now();
+        } else {
+          session.timeline.push({
+            ...revision,
+            id: `plan_${planId}`,
+            planId,
+            kind: "plan",
+            planType: p.type || "items",
+            entries: Array.isArray(p.entries) ? p.entries : [],
+            text: typeof p.content === "string" ? p.content : "",
+            streaming: true,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          });
+        }
+        break;
+      }
+      case "plan_removed": {
+        const planId = update.planId || update.plan?.planId;
+        const targetPlan = planId
+          ? session.timeline.findLast((i) => i.kind === "plan" && i.planId === planId)
+          : session.timeline.findLast((i) => i.kind === "plan");
+        if (targetPlan) {
+          Object.assign(targetPlan, revision, { removed: true, streaming: false, updatedAt: Date.now() });
+        }
+        break;
+      }
+      case "compaction_update": {
+        const compactionId = update.compactionId || `cmp_${this.itemSeq + 1}`;
+        const existingCmp = session.timeline.findLast(
+          (i) => i.kind === "compaction" && i.compactionId === compactionId,
+        );
+        if (existingCmp) {
+          Object.assign(existingCmp, revision, {
+            status: update.status || existingCmp.status,
+            error: update.error ?? existingCmp.error ?? null,
+            updatedAt: Date.now(),
+          });
+        } else {
+          session.timeline.push({
+            ...revision,
+            id: `cmp_${++this.itemSeq}`,
+            compactionId,
+            kind: "compaction",
+            status: update.status || "in_progress",
+            error: update.error ?? null,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          });
+        }
+        break;
+      }
+      case "notice": {
+        const text =
+          typeof update.text === "string"
+            ? update.text
+            : typeof update.message === "string"
+              ? update.message
+              : Array.isArray(update.content)
+                ? update.content.map((b) => b?.text || "").join("")
+                : update.content?.text || "";
+        if (text.trim()) {
+          session.timeline.push({
+            ...revision,
+            id: `notice_${++this.itemSeq}`,
+            kind: "notice",
+            level: update.level || update.severity || "info",
+            text: text.trim().slice(0, 1200),
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          });
+        }
+        break;
+      }
+      case "session_info_update": {
+        if (typeof update.title === "string" && update.title.trim()) {
+          session.title = update.title.trim().slice(0, 120);
         }
         break;
       }

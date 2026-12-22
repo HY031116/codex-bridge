@@ -1370,3 +1370,54 @@ test("CodexAcpBridge 支持生图工具与流式图片落盘、裁剪 rawOutput�
     /无权读取/,
   );
 });
+
+test("CodexAcpBridge 捕获终端输出流、退出码、上下文压缩、新版计划、通知与标题更新", async (t) => {
+  const bridge = new CodexAcpBridge({ createStream: () => createInMemoryAcpHarness().createStream() });
+  t.after(() => bridge.close());
+  const { sessionId } = await bridge.startSession({ title: "初始标题" });
+  const session = bridge.sessions.get(sessionId);
+  session.activeTurn = { turnId: "t_native", startedAt: Date.now(), turnStartIndex: session.timeline.length };
+
+  const emit = (update) => bridge._handleSessionUpdate({ sessionId, update });
+  emit({
+    sessionUpdate: "tool_call",
+    toolCallId: "cmd_1",
+    kind: "execute",
+    title: "Run tests",
+    status: "in_progress",
+    rawInput: { command: "npm test", cwd: "D:/demo" },
+  });
+  emit({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "cmd_1",
+    _meta: { terminal_output_delta: { data: "line1\n", terminal_id: "cmd_1" } },
+  });
+  emit({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "cmd_1",
+    status: "failed",
+    _meta: {
+      terminal_output_delta: { data: "line2\n", terminal_id: "cmd_1" },
+      terminal_exit: { exit_code: 2, signal: null, terminal_id: "cmd_1" },
+    },
+  });
+  emit({ sessionUpdate: "plan_update", plan: { type: "markdown", planId: "p1", content: "- 步骤一\n- 步骤二" } });
+  emit({ sessionUpdate: "plan_removed", planId: "p1" });
+  emit({ sessionUpdate: "compaction_update", compactionId: "c1", status: "in_progress" });
+  emit({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" });
+  emit({ sessionUpdate: "notice", level: "warning", text: "模型上下文接近上限" });
+  emit({ sessionUpdate: "session_info_update", title: "自动生成的新标题" });
+
+  const cmdItem = session.timeline.find((i) => i.toolCallId === "cmd_1");
+  assert.equal(cmdItem.terminalOutput, "line1\nline2\n");
+  assert.equal(cmdItem.exitCode, 2);
+  const planItem = session.timeline.find((i) => i.kind === "plan" && i.planId === "p1");
+  assert.equal(planItem.planType, "markdown");
+  assert.equal(planItem.removed, true);
+  const cmpItem = session.timeline.find((i) => i.kind === "compaction");
+  assert.equal(cmpItem.status, "completed");
+  const noticeItem = session.timeline.find((i) => i.kind === "notice");
+  assert.equal(noticeItem.level, "warning");
+  assert.match(noticeItem.text, /接近上限/);
+  assert.equal(session.title, "自动生成的新标题");
+});

@@ -416,6 +416,11 @@ test("三成员真实工作树和回环看板唤醒，主工具与面板均不�
   assert.match(appHtml, /data-swarm-reply-to/);
   assert.match(appHtml, /data-swarm-nudge-worker/);
   assert.match(appHtml, /lastTurnSummary\?\.generatedImages/);
+  assert.match(appHtml, /term-card/);
+  assert.match(appHtml, /diff-card/);
+  assert.match(appHtml, /usage-ring/);
+  assert.match(appHtml, /compaction-divider/);
+  assert.match(appHtml, /data-edit-prompt/);
   const imgTarget = path.join(cwd, "sample-output.png");
   await fs.writeFile(imgTarget, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"));
   const readImgRes = await client.callTool({ name: "codex_app_read_image", arguments: { path: imgTarget } });
