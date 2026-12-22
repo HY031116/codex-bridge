@@ -20,6 +20,8 @@ import { SwarmManager } from "./swarm-manager.mjs";
 import { SwarmBoardMcpServer } from "./swarm-board-mcp.mjs";
 import { createIsolatedWorktree } from "./worktree.mjs";
 import { AccountManager } from "./account-manager.mjs";
+import { CoordinatorNotifier } from "./coordinator-notifier.mjs";
+import { WorkerAccountPool } from "./worker-pool.mjs";
 
 /**
  * 规范化工作区路径（Windows 下统一大写盘符并去除末尾斜杠），避免同目录重复分组。
@@ -1279,15 +1281,69 @@ export class CodexAcpBridge {
     this.rateLimitsTtlMs = options.rateLimitsTtlMs ?? 45_000;
     this.reconnectPromise = null;
     this._eventWriteTails = new Map();
-    this.swarmManager = new SwarmManager({
-      dataDir: this.dataDir,
-      onWakeWorker: (s, w, text) => this._wakeWorker(s, w, text),
-      onSteerWorker: (_, w, prompt, expectedTurnId) => this.steerSession({
-        sessionId: w.sessionId, prompt, expectedTurnId, strictIdle: true, author: "model",
-      }),
-      onStopWorker: (_, w) => this.cancelTurn(w.sessionId),
-    });
-    this.boardMcpServer = new SwarmBoardMcpServer(this.swarmManager);
+    this.isPoolWorker = Boolean(options.isPoolWorker);
+    this.poolAccountId = options.poolAccountId || null;
+    this.coordinatorNotifier =
+      options.hostCoordinatorNotifier ||
+      options.coordinatorNotifier ||
+      new CoordinatorNotifier({ dataDir: this.dataDir });
+    this.workerPool = this.isPoolWorker
+      ? null
+      : new WorkerAccountPool({
+          hostBridge: this,
+          createSubBridge:
+            options.createSubBridge ||
+            ((subOpts) =>
+              new CodexAcpBridge({
+                isPoolWorker: true,
+                poolAccountId: subOpts.accountId,
+                codexHome: subOpts.codexHome,
+                dataDir: subOpts.dataDir,
+                defaultCwd: subOpts.defaultCwd,
+                pluginSettings: subOpts.pluginSettings,
+                hostSwarmManager: subOpts.hostSwarmManager,
+                hostBoardMcpServer: subOpts.hostBoardMcpServer,
+                hostCoordinatorNotifier: subOpts.hostCoordinatorNotifier,
+                createStream: options.createSubStream ? () => options.createSubStream(subOpts) : undefined,
+              })),
+        });
+    this.swarmManager =
+      options.hostSwarmManager ||
+      new SwarmManager({
+        dataDir: this.dataDir,
+        onWakeWorker: (s, w, text, meta) => this._wakeWorker(s, w, text, meta),
+        onSteerWorker: (_, w, prompt, expectedTurnId) =>
+          this.steerSession({
+            sessionId: w.sessionId,
+            prompt,
+            expectedTurnId,
+            strictIdle: true,
+            author: "model",
+          }),
+        onStopWorker: (_, w) => this.cancelTurn(w.sessionId),
+        onReleaseWorker: async (_, w) => {
+          const ownerBridge = this.workerPool?.getBridgeForSession(w.sessionId) || this;
+          const live = ownerBridge.sessions.get(w.sessionId);
+          if (live?.activeTurn) {
+            await ownerBridge.cancelTurn(w.sessionId).catch(() => {});
+          }
+          if (w.accountId && this.workerPool) {
+            this.workerPool.releaseLease(w.accountId);
+          }
+        },
+        onPickFailoverAccount: async ({ worker, failedAccountId }) => {
+          if (!this.workerPool) return null;
+          if (failedAccountId) this.workerPool.markCooldown(failedAccountId);
+          const nextId = await this.workerPool.selectAccount({
+            strategy: "auto_balance",
+            excludeAccountIds: [failedAccountId, worker?.accountId].filter(Boolean),
+          });
+          if (!nextId || nextId === failedAccountId) return null;
+          return { accountId: nextId };
+        },
+        onCoordinatorNotify: (s, actionable) => this._notifySwarmActionable(s, actionable),
+      });
+    this.boardMcpServer = options.hostBoardMcpServer || new SwarmBoardMcpServer(this.swarmManager);
     this._rolloutMetaCache = null;
     this._rolloutMetaScannedAt = 0;
     this._rolloutMetaMissingIds = new Set();
@@ -1303,46 +1359,139 @@ export class CodexAcpBridge {
     });
   }
 
-  async _wakeWorker(s, w, text) {
+  /**
+   * 仅在高优 Swarm 协作事件到达时，通过 CoordinatorNotifier 主动唤醒主 Antigravity 对话。
+   */
+  async _notifySwarmActionable(s, actionable = []) {
+    if (!this.coordinatorNotifier || !actionable?.length) return;
+    const targetConv = s.notifyConversationId || null;
+    const lines = actionable.slice(0, 6).map((m) => {
+      const replyHint = m.messageId && (m.type === "question" || m.type === "escalation") ? ` [replyTo=${m.messageId}]` : "";
+      const text = String(m.body || "").replace(/\s+/g, " ").slice(0, 180);
+      return `- #${m.seq} ${m.type} @${m.from}${replyHint}: ${text}`;
+    });
+    const lastSeq = actionable.at(-1).seq;
+    const hasUrgent = actionable.some((m) =>
+      ["escalation", "decision_gate", "question"].includes(m.type),
+    );
+    await this.coordinatorNotifier.notify({
+      conversationId: targetConv,
+      dedupeKey: `swarm:${s.swarmId}:seq:${lastSeq}`,
+      title: `Swarm [${s.title || s.swarmId}] ${actionable.length} 条协作事件`,
+      body: [
+        `Swarm: ${s.swarmId} | coordinatorSeq=${s.coordinatorSeq}`,
+        ...lines,
+        `请按需调用 codex_swarm_snapshot({ swarmId: "${s.swarmId}", actionableOnly: true }) 处理。`,
+      ].join("\n"),
+      urgent: hasUrgent,
+    });
+  }
+
+  /**
+   * 获取指定会话的所属 Bridge（用于透明路由跨账号并发池中的 Worker 会话）。
+   */
+  _resolveBridgeForSession(sessionId) {
+    if (!this.workerPool || !sessionId) return this;
+    return this.workerPool.getBridgeForSession(sessionId) || this;
+  }
+
+  /**
+   * 按 permissionId 查找其所在的 Bridge（主 Bridge 或池内某个子账号 Bridge）。
+   */
+  _resolveBridgeForPermission(permissionId) {
+    if (this.permissionWaiters.has(permissionId)) return this;
+    if (this.workerPool) {
+      for (const entry of this.workerPool.entries.values()) {
+        if (entry.bridge?.permissionWaiters?.has(permissionId)) {
+          return entry.bridge;
+        }
+      }
+    }
+    return this;
+  }
+
+  async _wakeWorker(s, w, text, meta = {}) {
     if (this.closing) throw Error("服务正在关闭");
     const modeId = w.workspaceMode === "inherit" ? "read-only" : "workspace-write";
+    // 为 Worker 选择目标账号（支持显式 accountId 或 auto_balance 均衡调度）。
+    let targetAccountId = w.accountId || w.preferredAccountId || null;
+    if (!targetAccountId && this.workerPool && (s.accountStrategy === "auto_balance")) {
+      targetAccountId = await this.workerPool.selectAccount({ strategy: "auto_balance" });
+    }
+    let targetBridge = this;
+    let resolvedAccountId = targetAccountId;
+    if (this.workerPool && targetAccountId) {
+      const picked = await this.workerPool.getOrCreateBridge(targetAccountId);
+      targetBridge = picked.bridge;
+      resolvedAccountId = picked.accountId;
+    }
+
     if (!w.sessionId) {
       if (w.workspaceMode === "branch" && !w.worktree) {
         if (!this.dataDir) throw Error("缺少工作树存储目录");
-        w.worktree = await createIsolatedWorktree({ repoDir: s.cwd, dataDir: this.dataDir, title: w.name });
+        w.worktree = await createIsolatedWorktree({
+          repoDir: s.cwd,
+          dataDir: this.dataDir,
+          title: w.name,
+          setupCommand: w.setupCommand || s.setupCommand || undefined,
+        });
       }
       if (this.closing) throw Error("服务正在关闭");
       const options = {
-        cwd: w.worktree?.worktreePath || s.cwd, title: s.title + " @" + w.name,
-        worktree: w.worktree, mcpServers: [await this.boardMcpServer.issue(s.swarmId, w.name)],
+        cwd: w.worktree?.worktreePath || s.cwd,
+        title: s.title + " @" + w.name,
+        worktree: w.worktree,
+        mcpServers: [await this.boardMcpServer.issue(s.swarmId, w.name)],
       };
-      if (w.forkFromSessionId) {
-        const fork = await this.forkSession({ ...options, sessionId: w.forkFromSessionId });
-        await this.setConfig({ sessionId: fork.sessionId, modeId });
-        if (w.modelId) await this.setConfig({ sessionId: fork.sessionId, configId: "model", value: w.modelId });
+      if (w.forkFromSessionId && targetBridge === this) {
+        const fork = await targetBridge.forkSession({ ...options, sessionId: w.forkFromSessionId });
+        await targetBridge.setConfig({ sessionId: fork.sessionId, modeId });
+        if (w.modelId) await targetBridge.setConfig({ sessionId: fork.sessionId, configId: "model", value: w.modelId });
+        if (w.effort) await targetBridge.setConfig({ sessionId: fork.sessionId, configId: "reasoning_effort", value: w.effort });
         w.sessionId = fork.sessionId;
       } else {
-        const session = await this.startSession({ ...options, modeId, modelId: w.modelId, createdBy: "model" });
+        const session = await targetBridge.startSession({
+          ...options,
+          modeId,
+          modelId: w.modelId,
+          effort: w.effort,
+          createdBy: "model",
+        });
         w.sessionId = session.sessionId;
       }
+      if (this.workerPool) {
+        this.workerPool.bindSession(w.sessionId, resolvedAccountId, targetBridge);
+        this.workerPool.acquireLease(resolvedAccountId);
+      }
+    } else if (this.workerPool) {
+      targetBridge = this.workerPool.getBridgeForSession(w.sessionId) || targetBridge;
     }
-    const live = await this.ensureLiveSession(w.sessionId);
+    const live = await targetBridge.ensureLiveSession(w.sessionId);
     if (live.activeTurn || live.modes?.currentModeId !== modeId) throw Error("会话忙或权限模式不符");
     w.modelId ??= live.models?.currentModelId ?? null;
-    const task = s.tasks.find((t) => t.owner === w.name);
+    const task = meta.task || s.tasks.find((t) => t.owner === w.name && t.taskId === w.currentTaskId) || s.tasks.find((t) => t.owner === w.name);
+    const dispatch = meta.dispatch || null;
     const downstream = s.tasks
       .filter((t) => Array.isArray(t.dependsOn) && task && t.dependsOn.includes(task.taskId))
       .map((t) => "@" + t.owner);
     const roster = s.workers.map((worker) => "@" + worker.name + (worker.role && worker.role !== worker.name ? `(${worker.role})` : "")).join("、");
+    const canSpawnHelper = (w.depth || 0) < (s.maxWorkerDepth ?? 2);
+    const setupNote = w.worktree?.setupResult
+      ? ` | 初始化脚本：${w.worktree.setupResult.ok ? "成功" : `失败(code=${w.worktree.setupResult.exitCode})`}`
+      : "";
+    const dispatchNote = task
+      ? ` | taskId=${task.taskId}${dispatch?.dispatchId ? ` dispatchId=${dispatch.dispatchId}` : ""}`
+      : "";
     const prompt = [
       "目标：" + s.goal,
-      "你的身份：@" + w.name + "（" + w.role + "），工作区：" + modeId + (w.worktree?.branch ? "，分支：" + w.worktree.branch : ""),
+      "你的身份：@" + w.name + "（" + w.role + "），工作区：" + modeId + (w.worktree?.branch ? "，分支：" + w.worktree.branch : "") + setupNote + dispatchNote,
       "成员：" + roster + (task?.dependsOn?.length ? " | 上游依赖：" + task.dependsOn.join("、") : "") + (downstream.length ? " | 下游等待：" + downstream.join("、") : ""),
-      "协作协议：用 board_read 查收消息，有决策歧义用 board_post(to:\"coordinator\", type:\"question\")，遇阻塞/越权用 type:\"escalation\"。",
-      "交付协议：完成后务必调用 task_report(status:\"done\", summary, evidence) 交卷并自动唤醒下游；等待答复或上游时调用 worker_wait 后结束本回合，不要轮询。",
+      "协作协议：用 board_read 查收消息，有决策歧义用 board_post(to:\"coordinator\", type:\"question\")，遇阻塞/越权用 type:\"escalation\"。" + (canSpawnHelper ? " 如需子任务并行协助，可调用 worker_spawn_helper（受嵌套深度上限保护）。" : ""),
+      "交付协议：完成后务必调用 task_report(status:\"done\", outcome:\"succeeded\"|\"failed\", summary, evidence, filesModified" + (dispatch?.dispatchId ? `, dispatchId:"${dispatch.dispatchId}"` : "") + ") 交卷并自动唤醒下游；等待答复或上游时调用 worker_wait 后结束本回合，不要轮询。",
       text,
     ].join("\n");
-    return this.sendPrompt({ sessionId: w.sessionId, prompt, wait: false, author: "model" });
+    const sent = await targetBridge.sendPrompt({ sessionId: w.sessionId, prompt, wait: false, author: "model" });
+    return { ...sent, accountId: resolvedAccountId ?? null };
   }
 
   /**
@@ -1412,6 +1561,37 @@ export class CodexAcpBridge {
       const turnId = extra.turnId ?? session.activeTurn?.turnId ?? session.lastTurnId;
       void this.swarmManager.turn(session.sessionId, turnId, status, extra)
         .catch(() => console.error("协作状态同步失败", session.sessionId));
+    }
+    // 普通单会话绑定了 notifyConversationId 时，在完成/异常/待审批状态直接尝试主动唤醒主对话。
+    if (!managed && !this.closing && this.coordinatorNotifier && session.notifyConversationId) {
+      const turnId = extra.turnId ?? session.activeTurn?.turnId ?? session.lastTurnId ?? "";
+      if (status === "completed" || status === "error" || status === "disconnected") {
+        const summaryText = extra.summary?.assistantText ? String(extra.summary.assistantText).slice(0, 260) : "";
+        const errText = extra.error ?? session.lastError ?? "";
+        void this.coordinatorNotifier.notify({
+          conversationId: session.notifyConversationId,
+          dedupeKey: `turn:${session.sessionId}:${turnId}:${status}`,
+          title: status === "completed"
+            ? `Codex 完成：${session.title || session.sessionId}`
+            : `Codex 异常：${session.title || session.sessionId}`,
+          body: [
+            `会话: ${session.sessionId} | 回合: ${turnId} | 状态: ${status}`,
+            errText ? `错误: ${errText}` : summaryText ? `摘要: ${summaryText}` : "",
+            `可用 codex_get_session({ sessionId: "${session.sessionId}" }) 读取交接卡。`,
+          ].filter(Boolean).join("\n"),
+          urgent: status !== "completed",
+        });
+      } else if (status === "waiting_permission" && session.pendingPermissions?.length) {
+        const p = session.pendingPermissions.at(-1);
+        const opTitle = p.toolCall?.title || p.toolCall?.name || p.toolCall?.kind || "操作";
+        void this.coordinatorNotifier.notify({
+          conversationId: session.notifyConversationId,
+          dedupeKey: `perm:${p.permissionId}`,
+          title: `Codex 待审批：${session.title || session.sessionId}`,
+          body: `会话 ${session.sessionId} 请求权限（${opTitle}），permissionId=${p.permissionId}。请用 codex_get_session({ sessionId: "${session.sessionId}", view: "permissions" }) 核对处理。`,
+          urgent: true,
+        });
+      }
     }
     if (!this.dataDir) return;
     const eventsDir = path.join(this.dataDir, "events");
@@ -3017,8 +3197,13 @@ export class CodexAcpBridge {
   }
 
   // 兼容只传随机 ID 的旧客户端。附带的每个归属字段都必须与服务端创建记录一致。
-  async respondPermission({ permissionId, optionId, cancel = false, ...context }, fromPanel = false) {
+  // 拒批时若提供 reason，将把引导原因回喂给 Codex 以便其换方案继续，而不必盲猜。
+  async respondPermission({ permissionId, optionId, cancel = false, reason, ...context }, fromPanel = false) {
     if (!permissionId || typeof permissionId !== "string") throw new Error("缺少审批 ID");
+    const owner = this._resolveBridgeForPermission(permissionId);
+    if (owner !== this) {
+      return owner.respondPermission({ permissionId, optionId, cancel, reason, ...context }, fromPanel);
+    }
     const waiter = this.permissionWaiters.get(permissionId);
     if (!waiter) return { permissionId, outcome: "already_resolved", status: "already_resolved" };
     const session = this.sessions.get(waiter.sessionId);
@@ -3037,6 +3222,13 @@ export class CodexAcpBridge {
       throw new Error("必须选择当前请求的有效 optionId 或单独设置 cancel=true");
     }
 
+    const chosenOption = !cancel ? entry.options.find((o) => o.optionId === optionId) : null;
+    const isRejected = Boolean(cancel || /reject|deny/i.test(String(chosenOption?.kind || "")));
+    const cleanReason = typeof reason === "string" ? reason.trim().slice(0, 600) : "";
+    if (cleanReason) {
+      entry.decisionReason = cleanReason;
+    }
+
     // 校验到消费期间不让出执行权。先排队发布新状态，再唤醒 ACP，避免覆盖下一条请求。
     this.permissionWaiters.delete(permissionId);
     session.pendingPermissions = session.pendingPermissions.filter((p) => p !== entry);
@@ -3047,13 +3239,31 @@ export class CodexAcpBridge {
       summary: buildTurnSummary(session, session.activeTurn.turnStartIndex),
     });
     const outcome = cancel ? { outcome: "cancelled" } : { outcome: "selected", optionId };
+    // 在唤醒 ACP 前捕获回合 ID 并立即发起拒批引导插话，减少快响应适配器提前结束回合导致的竞态。
+    const activeTurnId = session.activeTurn?.turnId;
+    const steerPromise =
+      isRejected && cleanReason && activeTurnId && !session.activeTurn.cancelling
+        ? this.steerSession({
+            sessionId: session.sessionId,
+            prompt: `[审批拒绝说明] ${cleanReason}（请根据此说明调整做法继续，不要重试原被拒操作。）`,
+            expectedTurnId: activeTurnId,
+            author: fromPanel ? "user" : "model",
+          }).catch(() => null)
+        : null;
     waiter.resolve({ outcome });
-    await written;
-    return { permissionId, ...outcome };
+    const [, steered] = await Promise.all([written, steerPromise]);
+    const reasonInjected = Boolean(steered?.steered);
+    return {
+      permissionId,
+      ...outcome,
+      ...(cleanReason ? { reason: cleanReason, reasonInjected } : {}),
+    };
   }
 
   // 重新核对实时状态，防止侧边栏依据过期快照通知宿主。
   claimPanelDelegation(permissionId) {
+    const owner = this._resolveBridgeForPermission(permissionId);
+    if (owner !== this) return owner.claimPanelDelegation(permissionId);
     const waiter = this.permissionWaiters.get(permissionId);
     const session = this.sessions.get(waiter?.sessionId);
     const p = session?.pendingPermissions.find((item) => item.permissionId === permissionId);
@@ -3070,6 +3280,8 @@ export class CodexAcpBridge {
 
   // 用户接管后取消倒计时，并撤销已发布的委托标记。
   async holdPermissionAutoDelegate({ permissionId }) {
+    const owner = this._resolveBridgeForPermission(permissionId);
+    if (owner !== this) return owner.holdPermissionAutoDelegate({ permissionId });
     const waiter = this.permissionWaiters.get(permissionId);
     if (!waiter) {
       throw new Error(`未找到待审批请求: ${permissionId}`);
@@ -3294,6 +3506,7 @@ export class CodexAcpBridge {
     mcpServers = [],
     worktree = null,
     createdBy = "user",
+    notifyConversationId = null,
   } = {}) {
     await this.loadPersistedIndex();
     await this._ensureFreshConnectionForAuthChange();
@@ -3325,6 +3538,9 @@ export class CodexAcpBridge {
       worktree,
     });
     this._syncModeModelFromConfigOptions(record);
+    if (notifyConversationId) {
+      record.notifyConversationId = notifyConversationId;
+    }
 
     const effectiveMode = modeId ?? this.pluginSettings?.defaultModeId;
     record.requestedMode = effectiveMode ?? null;
@@ -3828,6 +4044,10 @@ export class CodexAcpBridge {
     if (!targetId) {
       return null;
     }
+    const owner = this._resolveBridgeForSession(targetId);
+    if (owner !== this) {
+      return owner.getSessionSnapshot(targetId, { maxTimelineItems, hydrate });
+    }
     const currentAccountId = this.getCurrentAccountId();
     let session = this.sessions.get(targetId);
     const persisted = this.persistedIndex.get(targetId);
@@ -4111,7 +4331,11 @@ export class CodexAcpBridge {
   /**
    * 向指定会话发送指令。当 wait=true 时会等待回合结束，但一旦遇到待审批请求或超时会提前返回，避免死锁。
    */
-  async sendPrompt({ sessionId, prompt, images = [], mentions = [], author = "user", wait = true, timeoutMs = 120000, expectedTurnId, intent }) {
+  async sendPrompt({ sessionId, prompt, images = [], mentions = [], author = "user", wait = true, timeoutMs = 120000, expectedTurnId, intent, notifyConversationId }) {
+    const owner = this._resolveBridgeForSession(sessionId);
+    if (owner !== this) {
+      return owner.sendPrompt({ sessionId, prompt, images, mentions, author, wait, timeoutMs, expectedTurnId, intent, notifyConversationId });
+    }
     const cleanImages = normalizeImageAttachments(images);
     const hasText = Boolean(prompt && String(prompt).trim());
     if (!hasText && cleanImages.length === 0 && (!Array.isArray(mentions) || mentions.length === 0)) {
@@ -4121,6 +4345,9 @@ export class CodexAcpBridge {
     await this._ensureFreshConnectionForAuthChange();
     const conn = await this.ensureConnected();
     const session = await this.ensureLiveSession(sessionId);
+    if (notifyConversationId) {
+      session.notifyConversationId = notifyConversationId;
+    }
     const baseCwd = session.worktree?.worktreePath || session.cwd || this.defaultCwd;
     const cleanMentions = normalizeFileMentions(mentions, baseCwd);
     this.activeSessionId = session.sessionId;
@@ -4305,6 +4532,10 @@ export class CodexAcpBridge {
    * 在回合运行中途发送插话引导。
    */
   async steerSession({ sessionId, prompt, images = [], mentions = [], author = "user", expectedTurnId, strictIdle = false }) {
+    const owner = this._resolveBridgeForSession(sessionId);
+    if (owner !== this) {
+      return owner.steerSession({ sessionId, prompt, images, mentions, author, expectedTurnId, strictIdle });
+    }
     const cleanImages = normalizeImageAttachments(images);
     const hasText = Boolean(prompt && String(prompt).trim());
     if (!hasText && cleanImages.length === 0 && (!Array.isArray(mentions) || mentions.length === 0)) {
@@ -4372,6 +4603,10 @@ export class CodexAcpBridge {
    * 取消指定会话正在运行的回合。
    */
   async cancelTurn(sessionId) {
+    const owner = this._resolveBridgeForSession(sessionId);
+    if (owner !== this) {
+      return owner.cancelTurn(sessionId);
+    }
     const conn = await this.ensureConnected();
     const session = this.sessions.get(sessionId);
     if (!session) {
@@ -4398,6 +4633,10 @@ export class CodexAcpBridge {
    * 调整会话的模式或配置项（如模型、推理强度、审批模式）。
    */
   async setConfig({ sessionId, modeId, configId, value }) {
+    const owner = this._resolveBridgeForSession(sessionId);
+    if (owner !== this) {
+      return owner.setConfig({ sessionId, modeId, configId, value });
+    }
     const conn = await this.ensureConnected();
     const session = await this.ensureLiveSession(sessionId);
 
@@ -4772,9 +5011,15 @@ export class CodexAcpBridge {
    */
   async close() {
     this.closing = true;
-    await this.boardMcpServer.close();
+    if (!this.isPoolWorker) {
+      this.coordinatorNotifier?.close();
+      await this.workerPool?.close();
+      await this.boardMcpServer.close();
+    }
     await this._closeAcp();
-    await this.swarmManager.tail;
+    if (!this.isPoolWorker) {
+      await this.swarmManager.tail;
+    }
     this.sessionServers.clear();
   }
 

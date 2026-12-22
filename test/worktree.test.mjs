@@ -41,11 +41,14 @@ test("Git Worktree 隔离创建、状态差异检视与清理流程", async () =
       dataDir,
       title: "并行测试",
       branch: "codex/test-isolation",
+      setupCommand: "node -e \"require('fs').writeFileSync('setup-ok.txt','ready')\"",
     });
     assert.equal(wt.branch, "codex/test-isolation");
     assert.equal(wt.sourceDirty, true);
     assert.equal(wt.sourceUncommittedFilesCount, 2);
     assert.equal(wt.baseCommit, baseCommit);
+    assert.equal(wt.setupResult?.ok, true);
+    assert.equal(await fs.readFile(path.join(wt.worktreePath, "setup-ok.txt"), "utf-8"), "ready");
     await assert.rejects(fs.access(path.join(wt.worktreePath, "draft")), { code: "ENOENT" });
     assert.ok(wt.worktreePath.startsWith(path.join(dataDir, "worktrees")));
 

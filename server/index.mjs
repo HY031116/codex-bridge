@@ -208,6 +208,10 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     const resolvedOriginator = args.createdBy || args.author || defaultOriginator;
     // 只有省略模式才沿用项目或全局偏好，不根据调用者身份替换显式模式。
     const effectiveRequestedMode = args.modeId ?? prefs.modeId;
+    const notifyConversationId =
+      args.notifyConversationId ||
+      (await activeBridge.coordinatorNotifier?.resolveTargetConversationId?.()) ||
+      null;
 
     return activeBridge.startSession({
       cwd: sessionCwd,
@@ -220,6 +224,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       fastMode: args.fastMode,
       worktree,
       createdBy: resolvedOriginator,
+      notifyConversationId,
     });
   }
 
@@ -369,6 +374,10 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           .string()
           .optional()
           .describe("Optional custom branch name when isolateWorktree is true"),
+        notifyConversationId: z
+          .string()
+          .optional()
+          .describe("Optional Antigravity conversation ID for proactive wakeup notifications"),
         createdBy: z.enum(["model", "user"]).optional().describe("Originator tag"),
       }),
     },
@@ -452,6 +461,10 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           .string()
           .optional()
           .describe("Optional custom branch name when isolateWorktree is true"),
+        notifyConversationId: z
+          .string()
+          .optional()
+          .describe("Optional Antigravity conversation ID for proactive wakeup notifications (auto-detected when omitted)"),
       }),
     },
     async (args) => {
@@ -482,6 +495,10 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         }
       }
 
+      const resolvedNotifyConvId =
+        args.notifyConversationId ||
+        (await activeBridge.coordinatorNotifier?.resolveTargetConversationId?.()) ||
+        null;
       const result = await activeBridge.sendPrompt({
         sessionId: targetSessionId,
         expectedTurnId: args.expectedTurnId,
@@ -492,6 +509,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         author: args.author || "model",
         wait: args.wait ?? false,
         timeoutMs: args.timeoutMs ?? 120000,
+        notifyConversationId: resolvedNotifyConvId,
       });
 
       let summary;
@@ -506,13 +524,18 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           sessionId: result.sessionId,
           turnId: result.turnId,
         });
-        payload = { ...result, waitCommand };
+        const coordinatorWake = await activeBridge.coordinatorNotifier?.getStatus?.(resolvedNotifyConvId);
+        payload = { ...result, waitCommand, ...(coordinatorWake ? { coordinatorWake } : {}) };
         const wtNote = result.worktree?.branch
           ? `\n隔离分支：${result.worktree.branch}（${result.worktree.worktreePath}）`
           : "";
+        const wakeHint =
+          coordinatorWake?.mode === "agentapi"
+            ? `已启用主动唤醒（agentapi -> ${coordinatorWake.targetConversationId}）；如需兜底监听也可后台执行：`
+            : `若需在完成或待审批时自动唤醒，请用 run_command（WaitMsBeforeAsync: 500）后台执行：`;
         summary = [
           `已在后台启动 Codex 回合：会话 ${result.sessionId}（回合 ${result.turnId}）。${wtNote}`,
-          `若需在完成或待审批时自动唤醒，请用 run_command（WaitMsBeforeAsync: 500）后台执行：`,
+          wakeHint,
           waitCommand,
           `请求模式 ${result.requestedMode || "默认"}，实际模式 ${result.effectiveMode || "未知"}。纠偏请绑定 expectedTurnId。`,
         ].join("\n");
@@ -607,6 +630,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     eventSeq: z.number().int().positive().optional(),
     optionId: z.string().optional().describe("本次请求提供的选项标识"),
     cancel: z.boolean().optional().describe("取消时不同时提供选项"),
+    reason: z.string().max(600).optional().describe("拒绝或取消时附带的引导说明，将回喂给 Codex 以便其换方案继续"),
   }).strict();
 
   // 7. 响应安全审批请求
@@ -792,7 +816,8 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
   const id = z.string().min(1);
   const shard = z.object({ taskId: id.optional(), title: id.optional(), brief: id, dependsOn: z.array(id).optional() });
   const workers = z.array(z.object({
-    name: id, role: id.optional(), brief: id.optional(), modelId: id.optional(), forkFromSessionId: id.optional(),
+    name: id, role: id.optional(), brief: id.optional(), modelId: id.optional(), effort: id.optional(),
+    accountId: id.optional(), setupCommand: id.optional(), forkFromSessionId: id.optional(),
     workspace: z.enum(["inherit","branch"]).optional(), workspaceMode: z.enum(["inherit","branch"]).optional(),
     tasks: z.array(z.union([id, shard])).min(1).max(100).optional(), n: z.number().int().min(1).max(100).optional(),
     dependsOn: z.array(id).optional(),
@@ -816,10 +841,14 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       swarmId: s.swarmId, status: s.status, seq: s.seq,
       coordinatorSeq: s.coordinatorSeq ?? 0,
       coordinatorReadSeq: s.coordinatorReadSeq ?? 0,
+      pendingDeliveryId: s.pendingDelivery?.deliveryId ?? null,
       openRequestCount: (s.openRequests || []).length,
+      openGateCount: (s.gates || []).filter((g) => g.status === "open").length,
+      accountStrategy: s.accountStrategy || "default",
+      autoAccountFailover: Boolean(s.autoAccountFailover),
       alert: s.alert,
-      workers: s.workers.map(({ name, state, sessionId, activeTurnId, lastError }) =>
-        ({ name, state, sessionId, activeTurnId, lastError })),
+      workers: s.workers.map(({ name, state, sessionId, activeTurnId, lastError, accountId, parentWorker, depth }) =>
+        ({ name, state, sessionId, activeTurnId, lastError, accountId: accountId ?? null, parentWorker: parentWorker ?? null, depth: depth || 0 })),
     };
   }
 
@@ -829,7 +858,8 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     const pendingPermissions = [];
     const worktreeDiffs = [];
     for (const w of s.workers) {
-      const session = activeBridge.sessions.get(w.sessionId);
+      const ownerBridge = activeBridge._resolveBridgeForSession(w.sessionId);
+      const session = ownerBridge?.sessions?.get(w.sessionId);
       for (const p of session?.pendingPermissions || []) {
         pendingPermissions.push({ ...structuredClone(p), sessionId: w.sessionId, workerName: w.name });
       }
@@ -847,12 +877,24 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     return { ...s, pendingPermissions, worktreeDiffs };
   }
 
-  register("create", "创建协作组并派发命名成员，读任务用 inherit，写任务用 branch", {
+  register("create", "创建协作组并派发命名成员，读任务用 inherit，写任务用 branch；支持账号策略、自动限流接力、setupCommand 与主动唤醒", {
     title: id.optional(), goal: id, cwd: id.optional(), workers,
-    maxConcurrent: z.number().int().positive().optional(), maxAutoHops: z.number().int().nonnegative().optional(),
+    maxConcurrent: z.number().int().positive().optional(),
+    maxAutoHops: z.number().int().nonnegative().optional(),
+    maxWorkerDepth: z.number().int().min(0).max(4).optional(),
+    accountStrategy: z.enum(["default", "auto_balance"]).optional(),
+    autoAccountFailover: z.boolean().optional(),
+    setupCommand: id.optional(),
+    notifyConversationId: id.optional(),
   }, async args => {
     const { defaultCwd } = await resolveWorkspaceContext(args.cwd);
-    return compact(await manager.create({ ...args, cwd: defaultCwd }));
+    const notifyConversationId =
+      args.notifyConversationId ||
+      (await activeBridge.coordinatorNotifier?.resolveTargetConversationId?.()) ||
+      null;
+    const created = await manager.create({ ...args, cwd: defaultCwd, notifyConversationId });
+    const coordinatorWake = await activeBridge.coordinatorNotifier?.getStatus?.(notifyConversationId);
+    return { ...compact(created), ...(coordinatorWake ? { coordinatorWake } : {}) };
   });
   register("spawn", "追加成员，tasks 或 n 将展开带序号的分片", { swarmId: id, workers },
     async ({swarmId,workers}) => compact(await manager.spawn(swarmId,workers)));
@@ -861,15 +903,55 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       const { seq, messageId, delivery } = await manager.post(args.swarmId,args);
       return { seq, messageId, delivery };
     });
-  register("snapshot", "列出协作组或读取任务、待回复请求及看板增量", {
+  register("retry", "重试失败/阻塞/未报告任务（复用原分支与工作树，支持切换账号或模型）", {
+    swarmId: id, taskId: id.optional(), workerName: id.optional(), brief: id.optional(),
+    accountId: id.optional(), modelId: id.optional(), effort: id.optional(),
+  }, async args => {
+    const res = await manager.retry(args.swarmId, args);
+    return { ...res, swarm: compact(await manager.get(args.swarmId)) };
+  });
+  register("assign", "复用空闲 Worker 承接新任务（保留热会话与工作区）", {
+    swarmId: id, workerName: id, taskId: id.optional(), title: id.optional(),
+    brief: id, dependsOn: z.array(id).optional(),
+  }, async args => {
+    const task = await manager.assignTask(args.swarmId, args);
+    return { taskId: task.taskId, owner: task.owner, status: task.status };
+  });
+  register("release", "归档并释放指定成员资源，不篡改已完成任务状态", {
+    swarmId: id, workerName: id,
+  }, async ({ swarmId, workerName }) => manager.release(swarmId, workerName));
+  register("gate_create", "创建显式决策门，未决议前阻塞目标任务及下游调度", {
+    swarmId: id, taskId: id, question: id, options: z.array(id).max(12).optional(),
+  }, async args => manager.createGate(args.swarmId, args));
+  register("gate_resolve", "决议决策门（同值幂等，异值返回 answer_conflict），解锁下游任务", {
+    swarmId: id, gateId: id, resolution: id, note: z.string().max(600).optional(),
+  }, async args => manager.resolveGate(args.swarmId, args));
+  register("snapshot", "列出协作组或读取任务、决策门、待回复请求及看板增量（支持 peek/autoAck/ackDeliveryId）", {
     swarmId:id.optional(), sinceSeq:z.number().int().nonnegative().optional(),
     ackCoordinatorSeq:z.number().int().nonnegative().optional(),
+    ackDeliveryId:id.optional(),
+    peek:z.boolean().optional(),
+    autoAck:z.boolean().optional(),
     actionableOnly:z.boolean().optional(),
-    includeWorkers:z.boolean().optional(), maxChars:z.number().int().min(200).max(24000).optional(),
-  }, async ({swarmId,sinceSeq=0,ackCoordinatorSeq,actionableOnly=false,includeWorkers=true,maxChars=2400}) => {
+    includeWorkers:z.boolean().optional(),
+    includeDispatches:z.boolean().optional(),
+    maxChars:z.number().int().min(200).max(24000).optional(),
+  }, async ({swarmId,sinceSeq=0,ackCoordinatorSeq,ackDeliveryId,peek=false,autoAck=true,actionableOnly=false,includeWorkers=true,includeDispatches=false,maxChars=2400}) => {
     if (!swarmId) return { swarms: await manager.list() };
-    if (ackCoordinatorSeq != null) {
-      await manager.coordinatorInbox(swarmId, { ackUpToSeq: ackCoordinatorSeq });
+    let deliveryInfo = null;
+    if (ackDeliveryId || ackCoordinatorSeq != null) {
+      deliveryInfo = await manager.coordinatorInbox(swarmId, {
+        ackDeliveryId,
+        ackUpToSeq: ackCoordinatorSeq,
+        limit: 0,
+        peek: false,
+      });
+    } else if (actionableOnly) {
+      deliveryInfo = await manager.coordinatorInbox(swarmId, {
+        unreadOnly: true,
+        peek,
+        autoAck,
+      });
     }
     const s = await details(await manager.get(swarmId));
     const result = compact(s);
@@ -884,20 +966,32 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       board.push({ seq:m.seq, messageId:m.messageId, from:m.from, to:m.to, type:m.type, priority:m.priority, replyTo:m.replyTo, delivery:m.delivery, body });
       budget -= body.length + 120;
     }
-    return { ...result, board, nextSeq:board.at(-1)?.seq ?? sinceSeq,
+    return { ...result,
+      ...(deliveryInfo?.deliveryId ? { deliveryId: deliveryInfo.deliveryId } : {}),
+      board, nextSeq:board.at(-1)?.seq ?? sinceSeq,
       openRequests:(s.openRequests || []).map(r=>({seq:r.seq,messageId:r.messageId,from:r.from,type:r.type,body:clip(r.body,240)})),
-      tasks:s.tasks.map(t=>({taskId:t.taskId,owner:t.owner,status:t.status,stoppedWithoutReport:Boolean(t.stoppedWithoutReport),evidence:t.evidence ? clip(t.evidence,120) : undefined,summary:clip(t.summary,180)})),
+      gates:(s.gates || []).map(g=>({gateId:g.gateId,taskId:g.taskId,status:g.status,question:clip(g.question,180),options:g.options,resolution:g.resolution})),
+      tasks:s.tasks.map(t=>({
+        taskId:t.taskId,owner:t.owner,status:t.status,outcome:t.outcome??null,attempt:t.attempt??0,
+        activeDispatchId:t.activeDispatchId??null,
+        stoppedWithoutReport:Boolean(t.stoppedWithoutReport),
+        evidence:t.evidence ? clip(t.evidence,120) : undefined,
+        filesModified:(t.filesModified||[]).slice(0,10),
+        summary:clip(t.summary,180),
+        ...(includeDispatches ? { dispatchHistory: (t.dispatchHistory || []).slice(-5) } : {}),
+      })),
       pendingPermissions:s.pendingPermissions.length,
       worktreeDiffs:s.worktreeDiffs.map(({workerName,branch,changedFiles})=>({workerName,branch,changedFiles})) };
   });
-  register("wait", "生成逐成员绑定回合与高优协作游标的后台等待命令，唤醒后直接获得待办摘要", {
+  register("wait", "生成逐成员绑定回合与高优协作游标的后台等待命令，并汇报主动唤醒状态", {
     swarmId:id, mode:z.enum(["any","all"]).optional(), timeoutSec:z.number().int().positive().optional(),
     autoDelegateSec:z.number().nonnegative().optional(),
     allBoardEvents:z.boolean().optional(),
   }, async ({swarmId,mode="any",timeoutSec=1800,autoDelegateSec=0,allBoardEvents=false}) => {
     const s = await manager.get(swarmId);
+    const coordinatorWake = await activeBridge.coordinatorNotifier?.getStatus?.(s.notifyConversationId);
     const targets = s.workers.filter(w=>w.activeTurnId).map(w=>w.sessionId+"@"+w.activeTurnId);
-    if (!targets.length) return { ...compact(s), waitCommand:null, summary:clip(s.summary,1000) };
+    if (!targets.length) return { ...compact(s), waitCommand:null, summary:clip(s.summary,1000), ...(coordinatorWake ? { coordinatorWake } : {}) };
     if (targets.some(t=>!/^[\w.-]+@[\w.-]+$/.test(t))) throw Error("无法生成安全的等待目标");
     const script = path.join(PLUGIN_ROOT,"scripts","wait-turn.mjs");
     const dir = activeBridge.dataDir || path.join(PLUGIN_ROOT,".data");
@@ -905,7 +999,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     const cursorSeq = allBoardEvents ? s.seq : (s.coordinatorSeq ?? s.seq);
     const boardFlag = allBoardEvents ? " --all-board-events" : "";
     const waitCommand = `node "${script}" --data-dir "${dir}" ${args} --mode ${mode} --timeout ${timeoutSec} --swarm ${swarmId}@${cursorSeq}${boardFlag} --auto-delegate-sec ${autoDelegateSec}`;
-    return { swarmId, seq:s.seq, coordinatorSeq:s.coordinatorSeq ?? 0, waitCommand };
+    return { swarmId, seq:s.seq, coordinatorSeq:s.coordinatorSeq ?? 0, waitCommand, ...(coordinatorWake ? { coordinatorWake } : {}) };
   });
   register("stop", "停止单个成员或整个组，保留工作树", { swarmId:id, workerName:id.optional() },
     async ({swarmId,workerName})=>compact(await manager.stop(swarmId,workerName)));
@@ -929,15 +1023,18 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
     description:"协作看板详情与人工操作",
     _meta:{ui:{visibility:["app"]}},
     inputSchema:z.object({
-      action:z.enum(["list","get","post","stop_worker","stop_swarm","finish","cleanup_worktree"]),
-      swarmId:id.optional(), workerName:id.optional(), ...postFields, to:address.optional(), body:id.max(8000).optional(),
+      action:z.enum(["list","get","post","stop_worker","stop_swarm","finish","cleanup_worktree","retry","release","resolve_gate"]),
+      swarmId:id.optional(), workerName:id.optional(), taskId:id.optional(),
+      gateId:id.optional(), resolution:id.optional(), note:z.string().max(600).optional(),
+      accountId:id.optional(), modelId:id.optional(), brief:id.optional(),
+      ...postFields, to:address.optional(), body:id.max(8000).optional(),
       force:z.boolean().optional(), deleteBranch:z.boolean().optional(),
     }),
   }, async args => {
     const { action, swarmId, workerName } = args;
     if (action === "list") return okResult("ok",{swarms:await manager.list(),swarm:null});
     if (!swarmId) throw Error("缺少协作组编号");
-    if (["stop_worker","cleanup_worktree"].includes(action) && !workerName) throw Error("缺少成员名");
+    if (["stop_worker","cleanup_worktree","release"].includes(action) && !workerName) throw Error("缺少成员名");
     switch (action) {
       case "post":
         if (!args.to || !args.body) throw Error("请指定接收者和消息");
@@ -945,10 +1042,21 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         break;
       case "stop_worker": await manager.stop(swarmId,workerName); break;
       case "stop_swarm": await manager.stop(swarmId); break;
+      case "retry":
+        await manager.retry(swarmId,{taskId:args.taskId,workerName,brief:args.brief,accountId:args.accountId,modelId:args.modelId});
+        break;
+      case "release":
+        await manager.release(swarmId,workerName);
+        break;
+      case "resolve_gate":
+        if (!args.gateId || !args.resolution) throw Error("请指定决策门编号和决议内容");
+        await manager.resolveGate(swarmId,{gateId:args.gateId,resolution:args.resolution,note:args.note});
+        break;
       case "finish": await manager.finish(swarmId); break;
       case "cleanup_worktree":
         await manager.cleanup(swarmId,workerName,async w=>{
-          const live = activeBridge.sessions.get(w.sessionId);
+          const ownerBridge = activeBridge._resolveBridgeForSession(w.sessionId);
+          const live = ownerBridge?.sessions?.get(w.sessionId);
           if (live?.activeTurn) throw Error("回合尚未退出");
           await cleanupWorktree({...w.worktree, force:args.force, deleteBranch:args.deleteBranch});
           for (const record of [live,activeBridge.persistedIndex.get(w.sessionId)]) {
@@ -1176,11 +1284,12 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       action: z.enum(["claim", "respond"]),
       permissionId: z.string(),
       optionId: z.string().optional(),
+      reason: z.string().max(600).optional(),
     }),
     _meta: { ui: { visibility: ["app"] } },
-  }, async ({ action, permissionId, optionId }) => {
+  }, async ({ action, permissionId, optionId, reason }) => {
     if (action === "claim") return okResult("ok", { claimed: activeBridge.claimPanelDelegation(permissionId) });
-    return okResult("ok", await activeBridge.respondPermission({ permissionId, optionId }, true));
+    return okResult("ok", await activeBridge.respondPermission({ permissionId, optionId, reason }, true));
   });
 
   server.registerTool(

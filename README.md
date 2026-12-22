@@ -4,12 +4,13 @@ Antigravity 与本机 OpenAI Codex（基于 ACP 协议 `@agentclientprotocol/cod
 
 ## 核心特性
 
-1. **事件驱动异步协同与一键派发**
-   - `codex_send_prompt` 默认采用非阻塞异步派发，支持传入 `title` 与 `isolateWorktree` 一键新建并派发；配合零 Token 事件监听脚本 `scripts/wait-turn.mjs`（支持多会话 `--mode any|all` Fan-in 与多目标 `--target sessionId@turnId` 绑定），在 Codex 完成、遇到安全审批或异常时立即唤醒 Antigravity。
-   - 支持运行中途直接通过 `codex_send_prompt` / 侧边栏输入框进行 **Steer 纠偏插话**，通过 `codex_get_session` 按需读取 8 种精简视图（默认 `summary`、兼容 `compactHandover` 精简交接卡）。
+1. **事件驱动异步协同与主动唤醒**
+   - `codex_send_prompt` 默认采用非阻塞异步派发，支持传入 `title`、`isolateWorktree` 与 `notifyConversationId` 一键新建并派发；运行环境原生具备 `agentapi` 时自动推送高优事件唤醒主对话，同时保留零 Token 监听脚本 `scripts/wait-turn.mjs`（支持多会话 `--mode any|all` Fan-in 与多目标 `--target sessionId@turnId` 绑定）兜底。
+   - 支持运行中途 **Steer 纠偏插话**、生图输出落盘与按需安全读图，通过 `codex_get_session` 按需读取 8 种精简视图（默认 `card`）。
 2. **混合 Codex Swarm 多 Agent 协作与看板 UI**
-   - 提供 `codex_swarm_create` / `spawn` / `post` / `snapshot` / `wait` / `stop` / `finish` 全套编排工具，支持分片展开（`tasks` / `n`）、`inherit` / `branch` 工作区策略、有界并发槽与任务依赖校验。
-   - 内置单进程回环 HTTP MCP 共享消息板（`127.0.0.1`，逐 Worker `x-swarm-token` 身份鉴权），支持 `@mention` 唤醒、严格插话路由、防风暴自动跳数上限与停滞检测；侧边栏插件内直接提供完整 **Swarm 看板**（进度统计、集中审批条、Worker 卡片下钻时间线、实时消息板与 `@目标` 发送栏）。
+   - 提供 `codex_swarm_create` / `spawn` / `post` / `snapshot` / `wait` / `retry` / `assign` / `release` / `gate_create` / `gate_resolve` / `stop` / `finish` 全套编排工具，支持任务/执行尝试（`Dispatch`）分离与防过期回报、失败复用工作树重试、空闲成员复用接单、显式决策门（`answer_conflict` 冲突保护）、`worktree setupCommand` 初始化钩子、FIFO `deliveryId`/`ack` 邮箱确认与嵌套子成员派生（停父级联停止子孙）。
+   - 支持跨账号并发 Worker 池（`accountId` / `accountStrategy: "auto_balance"` + `autoAccountFailover`），在不改写主 `~/.codex/auth.json` 的前提下为不同 Worker 隔离 `CODEX_HOME` 分摊额度并支持限流接力。
+   - 内置单进程回环 HTTP MCP 共享消息板（`127.0.0.1`，逐 Worker `x-swarm-token` 鉴权）；侧边栏提供完整 **Swarm 看板**（决策门一键决议、集中审批条、待回复请求与停机提醒、重试/释放/清理分支、下钻时间线与实时消息板）。
 3. **可选 Git Worktree 并行隔离**
    - `codex_start_session(isolateWorktree: true)` 或 `codex_send_prompt(isolateWorktree: true)` 可为 Codex 开辟独立分支与工作目录，配合 `codex_worktree` 与 Swarm 看板一并检视 diff 状态并按需清理。
 4. **多账号管理、额度刷新与断档接力**
@@ -22,9 +23,9 @@ Antigravity 与本机 OpenAI Codex（基于 ACP 协议 `@agentclientprotocol/cod
 ## 模型侧 MCP 工具清单
 
 - **会话与派发**：`codex_open_panel`、`codex_list_sessions`、`codex_start_session`、`codex_send_prompt`、`codex_get_session`、`codex_set_config`、`codex_cancel`、`codex_rename_session`、`codex_fork_session`、`codex_worktree`、`codex_prepare_handover`
-- **审批与策略**：`codex_respond_permission`、`codex_resolve_permissions`、`codex_permission_stats`
-- **多账号管理**：`codex_list_accounts`、`codex_switch_account`
-- **Swarm 编排**：`codex_swarm_create`、`codex_swarm_spawn`、`codex_swarm_post`、`codex_swarm_snapshot`、`codex_swarm_wait`、`codex_swarm_stop`、`codex_swarm_finish`
+- **审批与策略**：`codex_respond_permission`（支持 `reason` 拒批引导）、`codex_resolve_permissions`、`codex_permission_stats`
+- **多账号管理**：`codex_list_accounts`（含 5h/周额度重置时间与可选主动刷新）、`codex_switch_account`
+- **Swarm 编排**：`codex_swarm_create`、`codex_swarm_spawn`、`codex_swarm_post`、`codex_swarm_snapshot`、`codex_swarm_wait`、`codex_swarm_retry`、`codex_swarm_assign`、`codex_swarm_release`、`codex_swarm_gate_create`、`codex_swarm_gate_resolve`、`codex_swarm_stop`、`codex_swarm_finish`
 
 ## 安装与部署
 

@@ -61,13 +61,27 @@ export class SwarmBoardMcpServer {
       unreadOnly:z.boolean().optional(),limit:z.number().int().min(1).max(100).optional(),
     },args=>m.inbox(id,name,args));
     tool("board_ack","确认已读序号",{upToSeq:z.number().int().nonnegative()},args=>m.inbox(id,name,args));
-    tool("task_report","报告任务状态、交付摘要与验证证据（done 以 worker_done 通知协调者并解锁下游，blocked 升级提醒协调者）",{
-      taskId:text.optional(),status:z.enum(["in_progress","blocked","done","failed"]),
-      summary:text,evidence:text.optional(),nextStep:text.optional(),
+    tool("task_report","报告任务状态、交付摘要、结果(succeeded/failed)、改动文件与验证证据（done 以 worker_done 通知协调者并解锁下游，blocked 升级提醒协调者）",{
+      taskId:text.optional(),
+      dispatchId:text.optional(),
+      status:z.enum(["in_progress","blocked","done","failed"]),
+      outcome:z.enum(["succeeded","failed"]).optional(),
+      summary:text,
+      evidence:text.optional(),
+      filesModified:z.array(text).max(60).optional(),
+      nextStep:text.optional(),
     },args=>m.report(id,name,args));
     tool("worker_wait","显式声明等待后续指令或上游依赖，避免被误判为未报告停机；调用后结束当前回合",{
       summary:text.optional(),
     },args=>m.reportWait(id,name,args));
+    tool("worker_spawn_helper","在嵌套深度上限内派生一个助手子成员协作完成子任务（停父将级联停止子成员）",{
+      name:text,
+      role:text.optional(),
+      brief:text,
+      workspaceMode:z.enum(["inherit","branch"]).optional(),
+      modelId:text.optional(),
+      dependsOn:z.array(text).optional(),
+    },args=>m.spawnHelper(id,name,args));
     res.once("close", () => void server.close().catch(() => {}));
     await server.connect(transport);
     await transport.handleRequest(req,res);

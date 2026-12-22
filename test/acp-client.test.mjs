@@ -1463,3 +1463,34 @@ test("CodexAcpBridge 支持 @ 文件引用透传、工作区文件枚举与会�
   await bridge.manageProject({ action: "unarchive_session", sessionId });
   assert.equal(bridge.projectPrefs.archivedSessions.includes(sessionId), false);
 });
+
+test("respondPermission 拒绝时附带 reason 会记录并自动回喂引导说明", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-deny-"));
+  const harness = createInMemoryAcpHarness({ requirePermission: true });
+  const bridge = new CodexAcpBridge({ dataDir, defaultCwd: dataDir, createStream: harness.createStream });
+  t.after(async () => {
+    await bridge.close();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await bridge.startSession({ cwd: dataDir, title: "拒批引导测试" });
+  const steeredPrompts = [];
+  bridge.steerSession = async (args) => {
+    steeredPrompts.push(args);
+    return { sessionId: args.sessionId, turnId: args.expectedTurnId, steered: true };
+  };
+
+  const first = await bridge.sendPrompt({ sessionId, prompt: "执行受限操作", wait: true });
+  assert.equal(first.outcome, "waiting_permission");
+  const perm = first.pendingPermissions[0];
+  const rejectOpt = perm.options.find((o) => /reject|deny/i.test(String(o.kind || "")));
+  const res = await bridge.respondPermission({
+    permissionId: perm.permissionId,
+    ...(rejectOpt ? { optionId: rejectOpt.optionId } : { cancel: true }),
+    reason: "请改为只读查看文件，不要修改配置",
+  });
+  assert.equal(res.reasonInjected, true);
+  assert.equal(steeredPrompts.length, 1);
+  assert.match(steeredPrompts[0].prompt, /审批拒绝说明/);
+  assert.match(steeredPrompts[0].prompt, /改为只读查看文件/);
+});

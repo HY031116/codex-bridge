@@ -19,7 +19,7 @@ test("看板仅回环监听，令牌绑定发送身份、任务、游标，停�
   await client.connect(new StreamableHTTPClientTransport(new URL(url),{requestInit:{headers:auth}}));
   t.after(()=>client.close());
   assert.deepEqual((await client.listTools()).tools.map(x=>x.name).sort(),
-    ["board_ack","board_post","board_read","task_report","worker_wait"]);
+    ["board_ack","board_post","board_read","task_report","worker_spawn_helper","worker_wait"]);
   const call = (name,args={}) => client.callTool({name,arguments:args});
   await call("board_post",{to:"bb",body:"审核",from:"coordinator",swarmId:"other"});
   assert.equal((await manager.get(id)).board.at(-1).from,"aa");
@@ -50,7 +50,7 @@ test("创建会话时适配器同步初始化看板不反向等待派发队列",
         requestInit:{headers:{"x-swarm-token":headers[0].value}},
       });
       await client.connect(transport,{timeout:1500});
-      assert.equal((await client.listTools()).tools.length,5);
+      assert.equal((await client.listTools()).tools.length,6);
       return {sessionId:"session",turnId:"turn"};
     } finally {
       await client.close();

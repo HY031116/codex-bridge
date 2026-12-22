@@ -1,6 +1,6 @@
 // Git Worktree 隔离管理模块：为并行多 Agent 编码任务创建独立分支与工作目录，并在验收后检视或清理。
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -53,9 +53,85 @@ function sanitizeBranchName(raw) {
 }
 
 /**
+ * 在隔离 Worktree 目录内执行可选初始化命令（仅由协调者显式传入，不接受来自不可信消息的注入）。
+ */
+export async function runWorktreeSetup({ worktreePath, setupCommand, timeoutMs = 5 * 60 * 1000 } = {}) {
+  const command = typeof setupCommand === "string" ? setupCommand.trim() : "";
+  if (!command) return null;
+  if (!worktreePath || !fs.existsSync(worktreePath)) {
+    throw new Error("Worktree 目录不存在，无法执行初始化命令");
+  }
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    const isWin = process.platform === "win32";
+    const shell = isWin ? process.env.ComSpec || "cmd.exe" : "/bin/sh";
+    const shellArgs = isWin ? ["/d", "/s", "/c", command] : ["-lc", command];
+    const child = spawn(shell, shellArgs, {
+      cwd: worktreePath,
+      env: process.env,
+      windowsHide: true,
+      windowsVerbatimArguments: isWin,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        // 忽略超时终止异常
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    const appendCap = (cur, chunk, limit = 4000) => {
+      const next = cur + chunk.toString("utf-8");
+      return next.length > limit ? next.slice(next.length - limit) : next;
+    };
+    child.stdout?.on("data", (c) => {
+      stdout = appendCap(stdout, c);
+    });
+    child.stderr?.on("data", (c) => {
+      stderr = appendCap(stderr, c);
+    });
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        command,
+        exitCode: null,
+        timedOut,
+        output: String(err?.message || err).slice(0, 1200),
+        durationMs: Date.now() - startedAt,
+      });
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n").slice(-1200);
+      resolve({
+        ok: !timedOut && code === 0,
+        command,
+        exitCode: timedOut ? null : code,
+        timedOut,
+        output: combined,
+        durationMs: Date.now() - startedAt,
+      });
+    });
+  });
+}
+
+/**
  * 为指定仓库创建隔离的 Git Worktree 目录与新分支。
  */
-export async function createIsolatedWorktree({ repoDir, dataDir, title, branch } = {}) {
+export async function createIsolatedWorktree({
+  repoDir,
+  dataDir,
+  title,
+  branch,
+  setupCommand,
+  setupTimeoutMs,
+} = {}) {
   if (!repoDir) {
     throw new Error("创建 Worktree 必须提供仓库目录 repoDir");
   }
@@ -99,6 +175,10 @@ export async function createIsolatedWorktree({ repoDir, dataDir, title, branch }
   const worktreePath = path.join(worktreesRoot, slug);
   runGit(["worktree", "add", "-b", targetBranch, worktreePath, baseCommit], repoRoot);
 
+  const setupResult = setupCommand
+    ? await runWorktreeSetup({ worktreePath, setupCommand, timeoutMs: setupTimeoutMs })
+    : null;
+
   return {
     repoRoot,
     worktreePath,
@@ -108,6 +188,8 @@ export async function createIsolatedWorktree({ repoDir, dataDir, title, branch }
     sourceDirty: sourceUncommittedFilesCount > 0,
     sourceUncommittedFilesCount,
     title: title ? String(title).trim() : "",
+    setupCommand: setupCommand ? String(setupCommand).trim() : "",
+    setupResult,
     createdAt: Date.now(),
   };
 }

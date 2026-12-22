@@ -2961,6 +2961,7 @@ const WORKER_STATE_LABELS = {
   waiting_permission: { text: "待审批", cls: "warn" },
   blocked: { text: "已阻塞", cls: "err" },
   stopped: { text: "已停止", cls: "" },
+  released: { text: "已释放", cls: "" },
   killed: { text: "已终止", cls: "err" },
   error: { text: "异常", cls: "err" },
 };
@@ -2970,6 +2971,7 @@ const MSG_TYPE_LABELS = {
   question: "提问",
   escalation: "升级求助",
   worker_done: "完成交卷",
+  decision_gate: "决策门",
   review: "审查",
   update: "汇报",
   handoff: "交接",
@@ -3182,20 +3184,39 @@ function renderSwarmDashboard() {
     }
   }
 
-  // 2.5 待回复请求（question / escalation）与停机未报告提醒条
+  // 2.5 待回复请求（question / escalation）、待决议决策门（decision_gate）与停机未报告提醒条
   const openReqs = sw.openRequests || [];
+  const openGates = (sw.gates || []).filter((g) => g.status === "open");
   const silentTasks = (sw.tasks || []).filter((t) => t.stoppedWithoutReport);
   const reqSig = JSON.stringify([
     openReqs.map((r) => [r.messageId, r.from, r.type, r.body]),
+    openGates.map((g) => [g.gateId, g.taskId, g.question, g.options]),
     silentTasks.map((t) => [t.taskId, t.owner]),
   ]);
   if (el.swarmReqStrip && reqSig !== state.lastSwarmReqSig) {
     state.lastSwarmReqSig = reqSig;
-    if (openReqs.length === 0 && silentTasks.length === 0) {
+    if (openReqs.length === 0 && openGates.length === 0 && silentTasks.length === 0) {
       el.swarmReqStrip.style.display = "none";
       el.swarmReqStrip.innerHTML = "";
     } else {
       el.swarmReqStrip.style.display = "flex";
+      const gateItems = openGates.map((g) => {
+        const opts = Array.isArray(g.options) && g.options.length
+          ? g.options
+              .map(
+                (opt) =>
+                  `<button type="button" class="btn primary" data-swarm-gate-id="${escapeHtml(g.gateId)}" data-swarm-gate-res="${escapeHtml(opt)}" style="height:24px;font-size:11px;padding:0 8px">${escapeHtml(opt)}</button>`,
+              )
+              .join("")
+          : `<input type="text" class="swarm-gate-input" data-swarm-gate-input="${escapeHtml(g.gateId)}" placeholder="输入决议" style="height:24px;width:110px;font-size:11px;padding:0 6px;border-radius:4px;border:1px solid var(--border);background:var(--bg);color:var(--fg)" /><button type="button" class="btn primary" data-swarm-gate-submit="${escapeHtml(g.gateId)}" style="height:24px;font-size:11px;padding:0 8px">决议</button>`;
+        return `
+          <div class="swarm-req-item">
+            <div class="swarm-req-meta" title="${escapeHtml(g.question || "")}">
+              <strong>[决策门 · ${escapeHtml(g.taskId)}]</strong> ${escapeHtml(g.question || "")}
+            </div>
+            <div class="swarm-perm-btns">${opts}</div>
+          </div>`;
+      });
       const reqItems = openReqs.map(
         (r) => `
           <div class="swarm-req-item">
@@ -3214,15 +3235,21 @@ function renderSwarmDashboard() {
             <button type="button" class="btn" data-swarm-nudge-worker="${escapeHtml(t.owner)}" style="height:24px;font-size:11px;padding:0 8px">提醒汇报</button>
           </div>`,
       );
-      el.swarmReqStrip.innerHTML = [...reqItems, ...silentItems].join("");
+      el.swarmReqStrip.innerHTML = [...gateItems, ...reqItems, ...silentItems].join("");
     }
   }
 
   // 3. 左侧 Worker 状态树
   const diffByWorker = new Map((sw.worktreeDiffs || []).map((d) => [d.workerName, d]));
+  const taskByOwner = new Map();
+  for (const t of sw.tasks || []) {
+    const prev = taskByOwner.get(t.owner);
+    if (!prev || t.status !== "done") taskByOwner.set(t.owner, t);
+  }
   const workersSig = JSON.stringify([
     (sw.workers || []).map((w) => {
       const d = diffByWorker.get(w.name);
+      const t = taskByOwner.get(w.name);
       return [
         w.name,
         w.role,
@@ -3230,10 +3257,16 @@ function renderSwarmDashboard() {
         w.activeTurnId || "",
         w.sessionId || "",
         w.workspaceMode,
+        w.accountId || "",
+        w.parentWorker || "",
         w.worktree?.branch || "",
         w.worktree?.cleanedAt || 0,
+        w.worktree?.setupResult?.ok ?? "",
         w.lastError || "",
         d?.changedFiles || 0,
+        t?.status || "",
+        t?.attempt || 0,
+        Boolean(t?.stoppedWithoutReport),
       ];
     }),
     state.swarmBusy,
@@ -3244,6 +3277,7 @@ function renderSwarmDashboard() {
       .map((w) => {
         const stMeta = WORKER_STATE_LABELS[w.state] || { text: w.state, cls: "" };
         const diff = diffByWorker.get(w.name);
+        const curTask = taskByOwner.get(w.name);
         const cardCls =
           w.state === "working"
             ? "running"
@@ -3254,20 +3288,39 @@ function renderSwarmDashboard() {
           w.workspaceMode === "branch" && w.worktree?.branch
             ? `分支 ${w.worktree.branch}${w.worktree.cleanedAt ? "（已清理）" : diff ? ` · ${diff.changedFiles || 0} 文件改动` : ""}`
             : "只读共享 (inherit)";
-        const isTerminal = w.state === "killed" || w.state === "stopped";
+        const isTerminal = w.state === "killed" || w.state === "stopped" || w.state === "released";
         const canCleanup = Boolean(isTerminal && w.worktree && !w.worktree.cleanedAt);
+        const canRetry = Boolean(
+          sw.status === "active" &&
+            !w.activeTurnId &&
+            curTask &&
+            (curTask.status === "failed" ||
+              curTask.status === "blocked" ||
+              curTask.stoppedWithoutReport ||
+              w.state === "error"),
+        );
+        const canRelease = Boolean(!isTerminal && !w.activeTurnId && w.sessionId);
+        const acctTag = w.accountId ? ` · 账号 ${String(w.accountId).slice(-6)}` : "";
+        const parentTag = w.parentWorker ? ` ↳@${w.parentWorker}` : "";
+        const attemptTag = curTask?.attempt > 1 ? ` · #${curTask.attempt}` : "";
+        const setupTag =
+          w.worktree?.setupResult && w.worktree.setupResult.ok === false
+            ? " · 初始化失败"
+            : w.worktree?.setupResult?.ok
+              ? " · 已初始化"
+              : "";
         const diffTitle = diff?.statusShort ? `变更文件：\n${diff.statusShort}` : wsText;
         return `
           <div class="swarm-worker-card ${cardCls}">
             <div class="swarm-worker-head">
               <span class="swarm-worker-name">
-                @${escapeHtml(w.name)}
+                @${escapeHtml(w.name)}${parentTag ? `<small style="opacity:.7;font-weight:400">${escapeHtml(parentTag)}</small>` : ""}
                 ${w.state === "working" ? `<span class="thread-spinner"></span>` : ""}
               </span>
               <span class="swarm-badge ${stMeta.cls}">${escapeHtml(stMeta.text)}</span>
             </div>
             <div class="swarm-worker-meta" title="${escapeHtml(diffTitle)}">
-              <span>${escapeHtml(wsText)}</span>
+              <span>${escapeHtml(wsText + setupTag + acctTag + attemptTag)}</span>
               ${w.modelId ? `<span>${escapeHtml(w.modelId)}</span>` : ""}
             </div>
             ${
@@ -3281,6 +3334,16 @@ function renderSwarmDashboard() {
               ${
                 w.sessionId
                   ? `<button type="button" class="btn" data-swarm-drill="${escapeHtml(w.sessionId)}" style="height:23px;font-size:11px;padding:0 8px">查看对话</button>`
+                  : ""
+              }
+              ${
+                canRetry
+                  ? `<button type="button" class="btn primary" data-swarm-retry-worker="${escapeHtml(w.name)}" data-swarm-retry-task="${escapeHtml(curTask.taskId)}" ${state.swarmBusy ? "disabled" : ""} style="height:23px;font-size:11px;padding:0 8px">重试</button>`
+                  : ""
+              }
+              ${
+                canRelease
+                  ? `<button type="button" class="btn" data-swarm-release-worker="${escapeHtml(w.name)}" ${state.swarmBusy ? "disabled" : ""} style="height:23px;font-size:11px;padding:0 8px" title="归档结果并释放会话资源">释放</button>`
                   : ""
               }
               ${
@@ -3308,7 +3371,15 @@ function renderSwarmDashboard() {
 
   // 4. 任务条
   const tasksSig = JSON.stringify(
-    (sw.tasks || []).map((t) => [t.taskId, t.owner, t.status, Boolean(t.stoppedWithoutReport), t.summary || ""]),
+    (sw.tasks || []).map((t) => [
+      t.taskId,
+      t.owner,
+      t.status,
+      t.outcome || "",
+      t.attempt || 0,
+      Boolean(t.stoppedWithoutReport),
+      t.summary || "",
+    ]),
   );
   if (el.swarmTasksStrip && tasksSig !== state.lastSwarmTasksSig) {
     state.lastSwarmTasksSig = tasksSig;
@@ -3323,8 +3394,14 @@ function renderSwarmDashboard() {
               : t.status === "blocked" || t.status === "failed"
                 ? "!"
                 : "○";
-        const suffix = t.stoppedWithoutReport ? " (未报告)" : "";
-        return `<span class="swarm-task-chip ${escapeHtml(t.status)}${t.stoppedWithoutReport ? " silent" : ""}" title="${escapeHtml(t.evidence ? t.summary + "\n验证: " + t.evidence : t.summary || t.title || "")}">${icon} @${escapeHtml(t.owner)}${suffix}: ${escapeHtml(t.summary || t.title || t.taskId)}</span>`;
+        const suffix = [
+          t.stoppedWithoutReport ? "未报告" : "",
+          t.attempt > 1 ? `尝试#${t.attempt}` : "",
+          t.outcome === "failed" ? "失败" : "",
+        ]
+          .filter(Boolean)
+          .join("/");
+        return `<span class="swarm-task-chip ${escapeHtml(t.status)}${t.stoppedWithoutReport ? " silent" : ""}" title="${escapeHtml(t.evidence ? t.summary + "\n验证: " + t.evidence : t.summary || t.title || "")}">${icon} @${escapeHtml(t.owner)}${suffix ? " (" + escapeHtml(suffix) + ")" : ""}: ${escapeHtml(t.summary || t.title || t.taskId)}</span>`;
       })
       .join("");
   }
@@ -6384,6 +6461,23 @@ if (el.swarmWorkersCol) {
       return;
     }
 
+    const retryBtn = e.target.closest("[data-swarm-retry-worker]");
+    if (retryBtn && !state.swarmBusy) {
+      const workerName = retryBtn.getAttribute("data-swarm-retry-worker");
+      const taskId = retryBtn.getAttribute("data-swarm-retry-task");
+      if (!workerName) return;
+      await runSwarmAction("retry", { workerName, taskId: taskId || undefined }, `已重新派发 @${workerName}`);
+      return;
+    }
+
+    const releaseBtn = e.target.closest("[data-swarm-release-worker]");
+    if (releaseBtn && !state.swarmBusy) {
+      const workerName = releaseBtn.getAttribute("data-swarm-release-worker");
+      if (!workerName) return;
+      await runSwarmAction("release", { workerName }, `已归档并释放 @${workerName}`);
+      return;
+    }
+
     const stopBtn = e.target.closest("[data-swarm-stop-worker]");
     if (stopBtn && !state.swarmBusy) {
       const workerName = stopBtn.getAttribute("data-swarm-stop-worker");
@@ -6429,6 +6523,26 @@ if (el.swarmWorkersCol) {
 
 if (el.swarmReqStrip) {
   el.swarmReqStrip.onclick = async (e) => {
+    const gateBtn = e.target.closest("[data-swarm-gate-id]");
+    if (gateBtn && !state.swarmBusy) {
+      const gateId = gateBtn.getAttribute("data-swarm-gate-id");
+      const resolution = gateBtn.getAttribute("data-swarm-gate-res");
+      if (!gateId || !resolution) return;
+      await runSwarmAction("resolve_gate", { gateId, resolution }, `已决议决策门为「${resolution}」`);
+      return;
+    }
+    const gateSubmit = e.target.closest("[data-swarm-gate-submit]");
+    if (gateSubmit && !state.swarmBusy) {
+      const gateId = gateSubmit.getAttribute("data-swarm-gate-submit");
+      const input = el.swarmReqStrip.querySelector(`[data-swarm-gate-input="${gateId}"]`);
+      const resolution = input?.value?.trim() || "";
+      if (!gateId || !resolution) {
+        showToast("请输入决策门决议内容");
+        return;
+      }
+      await runSwarmAction("resolve_gate", { gateId, resolution }, `已决议决策门为「${resolution}」`);
+      return;
+    }
     const replyBtn = e.target.closest("[data-swarm-reply-to]");
     if (replyBtn) {
       const msgId = replyBtn.getAttribute("data-swarm-reply-to");
