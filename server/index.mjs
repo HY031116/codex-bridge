@@ -1300,22 +1300,87 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
   );
 
   // 8.9 多账号管理：列出与一键切换已保存账号（仅返回脱敏展示信息）
+  const formatLocalTimestamp = (ms) => {
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const formatQuotaWindow = (label, win, now = Date.now()) => {
+    if (!win || typeof win !== "object") return "";
+    const pct = win.leftPercent != null ? `${win.leftPercent}%` : "-";
+    let resetText = "";
+    if (Number.isFinite(win.resetsAtMs) && win.resetsAtMs > 0) {
+      const diffMs = win.resetsAtMs - now;
+      const absTime = formatLocalTimestamp(win.resetsAtMs);
+      if (diffMs <= 0) {
+        resetText = ` (重置 ${absTime}, 已过重置点)`;
+      } else {
+        const totalMin = Math.ceil(diffMs / 60_000);
+        const days = Math.floor(totalMin / 1440);
+        const hours = Math.floor((totalMin % 1440) / 60);
+        const mins = totalMin % 60;
+        const remain = days > 0 ? `${days}天${hours}h` : hours > 0 ? `${hours}h${mins}m` : `${mins}m`;
+        resetText = ` (重置 ${absTime}, 约${remain}后)`;
+      }
+    }
+    return `${label}=${pct}${resetText}`;
+  };
+
   server.registerTool(
     "codex_list_accounts",
     {
       title: "List Codex Accounts",
       description:
-        "List saved Codex accounts in the local plugin vault (masked email/alias/plan/quota only, never secrets).",
-      inputSchema: z.object({}),
+        "List saved Codex accounts in the local plugin vault with 5h/weekly quota left percent, reset times, and optional live refresh (never secrets).",
+      inputSchema: z.object({
+        refreshRateLimits: z
+          .boolean()
+          .optional()
+          .describe("Set true to safely probe live quota & reset times before listing"),
+        accountId: z
+          .string()
+          .optional()
+          .describe("Optional account id when refreshRateLimits is true to refresh only that account"),
+      }),
     },
-    async () => {
-      const data = await activeBridge.listManagedAccounts();
-      const lines = data.accounts.map(
-        (a) =>
-          `- ${a.isActive ? "[当前] " : ""}${a.label} | id=${a.id} | plan=${a.planType || "-"}${a.lastRateLimits?.primary ? ` | 5h=${a.lastRateLimits.primary.leftPercent}%` : ""}`,
-      );
+    async ({ refreshRateLimits = false, accountId } = {}) => {
+      let data;
+      let refreshMeta = null;
+      if (refreshRateLimits) {
+        const refreshed = await activeBridge.refreshManagedAccountRateLimits({ id: accountId });
+        data = refreshed;
+        refreshMeta = {
+          refreshedCount: refreshed.refreshedCount,
+          skippedCount: refreshed.skippedCount,
+          failedCount: refreshed.failedCount,
+        };
+      } else {
+        data = await activeBridge.listManagedAccounts();
+      }
+      const now = Date.now();
+      const lines = data.accounts.map((a) => {
+        const rl = a.lastRateLimits;
+        const parts = [
+          `- ${a.isActive ? "[当前] " : ""}${a.label}`,
+          `id=${a.id}`,
+          `plan=${a.planType || "-"}`,
+        ];
+        if (rl?.primary) parts.push(formatQuotaWindow("5h", rl.primary, now));
+        if (rl?.secondary) parts.push(formatQuotaWindow("周", rl.secondary, now));
+        if (rl?.individualLimit) parts.push(formatQuotaWindow("个人限额", rl.individualLimit, now));
+        if (Number.isFinite(rl?.updatedAt) && rl.updatedAt > 0) {
+          parts.push(`更新=${formatLocalTimestamp(rl.updatedAt)}`);
+        }
+        return parts.join(" | ");
+      });
+      const refreshHint = refreshMeta
+        ? `（已刷新 ${refreshMeta.refreshedCount} 个，跳过 ${refreshMeta.skippedCount} 个，失败 ${refreshMeta.failedCount} 个）`
+        : "";
       return okResult(
-        lines.length > 0 ? `已保存 ${lines.length} 个 Codex 账号：\n${lines.join("\n")}` : "暂未保存任何 Codex 账号。",
+        lines.length > 0
+          ? `已保存 ${lines.length} 个 Codex 账号${refreshHint}：\n${lines.join("\n")}`
+          : "暂未保存任何 Codex 账号。",
         data,
       );
     },

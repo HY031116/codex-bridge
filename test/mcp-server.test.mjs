@@ -279,11 +279,33 @@ test("record-workspace 钩子正确记录当前对话工作区并被 MCP Server 
       const full = await client.callTool({ name: "codex_prepare_handover", arguments: { sessionId: sid, mode: "full" } });
       assert.deepEqual(full.structuredContent.handover.originalGoals, ["检查关卡生成逻辑"]);
 
+      await bridge.accountManager.load();
+      bridge.accountManager.accounts.set("acct_test_1", {
+        id: "acct_test_1",
+        accountId: "acct_test_1",
+        authMode: "chatgpt",
+        email: "demo@example.com",
+        planType: "plus",
+        alias: "测试账号",
+        lastRateLimits: {
+          planType: "plus",
+          primary: { leftPercent: 92, resetsAtMs: Date.now() + 2 * 3600_000 },
+          secondary: { leftPercent: 88, resetsAtMs: Date.now() + 2 * 86400_000 },
+          updatedAt: Date.now(),
+        },
+      });
+      await bridge.accountManager.save();
+
       const acctsList = await client.callTool({
         name: "codex_list_accounts",
-        arguments: {},
+        arguments: { refreshRateLimits: true },
       });
       assert.equal(Array.isArray(acctsList.structuredContent.accounts), true);
+      assert.equal(typeof acctsList.structuredContent.refreshedCount, "number");
+      assert.match(acctsList.content[0].text, /5h=92%/);
+      assert.match(acctsList.content[0].text, /周=88%/);
+      assert.match(acctsList.content[0].text, /重置 /);
+      assert.match(acctsList.content[0].text, /更新=/);
 
       const appAccts = await client.callTool({
         name: "codex_app_accounts",
