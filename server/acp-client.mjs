@@ -6,7 +6,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   AGENT_METHODS,
   CLIENT_METHODS,
@@ -61,12 +61,55 @@ function normalizeImageAttachments(images = []) {
 }
 
 /**
+ * 规范化 @ 文件引用列表，生成安全的 ACP resource_link 内容块与展示元信息。
+ */
+function normalizeFileMentions(mentions = [], baseCwd = "") {
+  if (!Array.isArray(mentions)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const m of mentions) {
+    if (!m || typeof m !== "object") continue;
+    const rawPath = typeof m.path === "string" && m.path.trim()
+      ? m.path.trim()
+      : typeof m.uri === "string"
+        ? uriToLocalPath(m.uri)
+        : "";
+    if (!rawPath) continue;
+    const absPath = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : baseCwd
+        ? path.resolve(baseCwd, rawPath)
+        : "";
+    if (!absPath) continue;
+    const normKey = normalizeWorkspacePath(absPath).toLowerCase();
+    if (seen.has(normKey)) continue;
+    seen.add(normKey);
+    const name = typeof m.name === "string" && m.name.trim()
+      ? m.name.trim().slice(0, 120)
+      : path.basename(absPath);
+    out.push({
+      name,
+      path: absPath,
+      relPath: baseCwd && isSubPathOf(absPath, baseCwd)
+        ? path.relative(baseCwd, absPath).replace(/\\/g, "/")
+        : name,
+      uri: pathToFileURL(absPath).toString(),
+    });
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+/**
  * 构造发送给 ACP session/prompt 或 _session/steering 的多模态内容块。
  */
-function buildPromptBlocks(prompt, images = []) {
+function buildPromptBlocks(prompt, images = [], mentions = []) {
   const blocks = [];
   const text = String(prompt ?? "").trim();
-  blocks.push({ type: "text", text: text || "请查看附带图片。" });
+  blocks.push({ type: "text", text: text || (images.length > 0 ? "请查看附带图片。" : "请查看引用的文件。") });
+  for (const m of mentions) {
+    blocks.push({ type: "resource_link", name: m.name, uri: m.uri });
+  }
   for (const img of images) {
     blocks.push({ type: "image", data: img.data, mimeType: img.mimeType });
   }
@@ -1197,6 +1240,7 @@ export class CodexAcpBridge {
       pinnedProjects: [],
       hiddenProjects: [],
       collapsedProjects: [],
+      archivedSessions: [],
       projectDefaults: {},
     };
     this.pluginSettings = normalizePluginSettings(options.pluginSettings);
@@ -1455,6 +1499,7 @@ export class CodexAcpBridge {
         pinnedProjects: Array.isArray(parsedProj.pinnedProjects) ? parsedProj.pinnedProjects : [],
         hiddenProjects: Array.isArray(parsedProj.hiddenProjects) ? parsedProj.hiddenProjects : [],
         collapsedProjects: Array.isArray(parsedProj.collapsedProjects) ? parsedProj.collapsedProjects : [],
+        archivedSessions: Array.isArray(parsedProj.archivedSessions) ? parsedProj.archivedSessions : [],
         projectDefaults:
           parsedProj.projectDefaults && typeof parsedProj.projectDefaults === "object"
             ? parsedProj.projectDefaults
@@ -3533,8 +3578,22 @@ export class CodexAcpBridge {
   /**
    * 管理项目列表（添加、隐藏/移除、折叠记忆、记录项目默认配置）。
    */
-  async manageProject({ action, cwd, defaults } = {}) {
+  async manageProject({ action, cwd, sessionId, defaults } = {}) {
     await this.loadPersistedIndex();
+    if (action === "archive_session" || action === "unarchive_session") {
+      const targetId = String(sessionId || cwd || "").trim();
+      if (!targetId) throw new Error("必须提供会话 ID");
+      const cur = Array.isArray(this.projectPrefs.archivedSessions)
+        ? this.projectPrefs.archivedSessions
+        : [];
+      if (action === "archive_session") {
+        this.projectPrefs.archivedSessions = Array.from(new Set([...cur, targetId]));
+      } else {
+        this.projectPrefs.archivedSessions = cur.filter((id) => id !== targetId);
+      }
+      await this.saveProjectPrefs();
+      return structuredClone(this.projectPrefs);
+    }
     const normalized = cwd ? normalizeWorkspacePath(cwd) : "";
     if (!normalized) {
       throw new Error("必须提供项目目录 cwd");
@@ -3579,6 +3638,185 @@ export class CodexAcpBridge {
 
     await this.saveProjectPrefs();
     return structuredClone(this.projectPrefs);
+  }
+
+  _resolveTargetWorkspaceDir(sessionId, explicitCwd) {
+    const live = sessionId ? this.sessions.get(sessionId) : null;
+    const persisted = sessionId ? this.persistedIndex.get(sessionId) : null;
+    return (
+      explicitCwd ||
+      live?.worktree?.worktreePath ||
+      live?.cwd ||
+      persisted?.worktree?.worktreePath ||
+      persisted?.cwd ||
+      this.defaultCwd
+    );
+  }
+
+  /**
+   * 枚举当前会话工作区内的文件供 UI `@` 模糊搜索引用（优先 git ls-files，非 Git 回退受限遍历）。
+   */
+  async listWorkspaceFiles({ sessionId, cwd, query = "", limit = 60 } = {}) {
+    await this.loadPersistedIndex();
+    const rootDir = this._resolveTargetWorkspaceDir(sessionId, cwd);
+    if (!rootDir || !fs.existsSync(rootDir)) return { rootDir: rootDir || "", files: [] };
+    const absRoot = path.resolve(rootDir);
+    const maxItems = Math.max(1, Math.min(120, Number(limit) || 60));
+    let relPaths = [];
+
+    try {
+      const out = execFileSync("git", ["ls-files", "-co", "--exclude-standard"], {
+        cwd: absRoot,
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+        timeout: 4000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      relPaths = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    } catch {
+      const skip = new Set([".git", "node_modules", "dist", ".data", "Intermediate", "Saved", "Binaries", ".next", "target"]);
+      const stack = [""];
+      while (stack.length > 0 && relPaths.length < 1500) {
+        const rel = stack.pop();
+        const dir = rel ? path.join(absRoot, rel) : absRoot;
+        let entries = [];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const ent of entries) {
+          if (skip.has(ent.name)) continue;
+          const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
+          if (ent.isDirectory()) stack.push(nextRel);
+          else if (ent.isFile()) relPaths.push(nextRel);
+          if (relPaths.length >= 1500) break;
+        }
+      }
+    }
+
+    const q = String(query || "").trim().toLowerCase().replace(/\\/g, "/");
+    const matched = [];
+    for (const rel of relPaths) {
+      const norm = rel.replace(/\\/g, "/");
+      const lower = norm.toLowerCase();
+      if (q && !lower.includes(q)) continue;
+      const base = path.posix.basename(lower);
+      const score = !q ? 0 : base === q ? 0 : base.startsWith(q) ? 1 : lower.includes(`/${q}`) ? 2 : 3;
+      matched.push({ rel: norm, name: path.posix.basename(norm), score });
+    }
+    matched.sort((a, b) => a.score - b.score || a.rel.length - b.rel.length || a.rel.localeCompare(b.rel));
+    return {
+      rootDir: absRoot,
+      files: matched.slice(0, maxItems).map(({ rel, name }) => ({
+        name,
+        relPath: rel,
+        path: path.join(absRoot, rel),
+      })),
+    };
+  }
+
+  /**
+   * 只读查看当前会话工作区或隔离 Worktree 的 Git 改动汇总与单文件 diff。
+   */
+  async getWorkspaceChanges({ sessionId, cwd, file } = {}) {
+    await this.loadPersistedIndex();
+    const rootDir = this._resolveTargetWorkspaceDir(sessionId, cwd);
+    if (!rootDir || !fs.existsSync(rootDir)) {
+      return { isGitRepo: false, rootDir: rootDir || "", files: [], diff: "" };
+    }
+    const absRoot = path.resolve(rootDir);
+    const runGit = (args) =>
+      execFileSync("git", args, {
+        cwd: absRoot,
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+        timeout: 6000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+
+    let branch = "";
+    try {
+      branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"]).trim();
+    } catch {
+      return { isGitRepo: false, rootDir: absRoot, files: [], diff: "" };
+    }
+
+    if (file) {
+      const cleanRel = String(file).replace(/\\/g, "/").trim();
+      const targetAbs = path.resolve(absRoot, cleanRel);
+      if (!isSubPathOf(targetAbs, absRoot)) {
+        throw new Error("无权读取工作区之外的文件差异");
+      }
+      let diffText = "";
+      try {
+        diffText = runGit(["diff", "HEAD", "--", cleanRel]);
+      } catch {
+        diffText = "";
+      }
+      if (!diffText.trim()) {
+        try {
+          diffText = runGit(["diff", "--", cleanRel]);
+        } catch {
+          diffText = "";
+        }
+      }
+      if (!diffText.trim() && fs.existsSync(targetAbs)) {
+        const stat = fs.statSync(targetAbs);
+        if (stat.isFile() && stat.size <= 256 * 1024) {
+          const preview = fs.readFileSync(targetAbs, "utf-8").split(/\r?\n/).slice(0, 160);
+          diffText = preview.map((l) => `+${l}`).join("\n");
+        }
+      }
+      if (diffText.length > 24000) {
+        diffText = `${diffText.slice(0, 24000)}\n... [diff 已截断，可在编辑器查看完整文件]`;
+      }
+      return { isGitRepo: true, rootDir: absRoot, branch, file: cleanRel, diff: diffText };
+    }
+
+    const statusOut = runGit(["status", "--short", "-uall"]);
+    const numstatMap = new Map();
+    const parseNumstat = (raw) => {
+      for (const line of String(raw || "").split(/\r?\n/)) {
+        const m = line.match(/^(\d+|-)\t(\d+|-)\t(.+)$/);
+        if (!m) continue;
+        const key = m[3].replace(/\\/g, "/");
+        const prev = numstatMap.get(key) || { added: 0, removed: 0 };
+        prev.added += m[1] === "-" ? 0 : Number(m[1]);
+        prev.removed += m[2] === "-" ? 0 : Number(m[2]);
+        numstatMap.set(key, prev);
+      }
+    };
+    try {
+      parseNumstat(runGit(["diff", "--numstat", "HEAD"]));
+    } catch {
+      try {
+        parseNumstat(runGit(["diff", "--numstat"]));
+      } catch {
+        // 新仓库尚无 HEAD 时跳过
+      }
+    }
+
+    const files = [];
+    for (const line of statusOut.split(/\r?\n/)) {
+      if (!line.trim() || line.length < 4) continue;
+      const code = line.slice(0, 2).trim() || "M";
+      let rel = line.slice(3).trim();
+      const arrowIdx = rel.indexOf(" -> ");
+      if (arrowIdx >= 0) rel = rel.slice(arrowIdx + 4);
+      rel = rel.replace(/^"(.*)"$/, "$1").replace(/\\/g, "/");
+      const st = numstatMap.get(rel) || { added: 0, removed: 0 };
+      files.push({
+        status: code,
+        path: rel,
+        absPath: path.join(absRoot, rel),
+        added: st.added,
+        removed: st.removed,
+      });
+    }
+    return { isGitRepo: true, rootDir: absRoot, branch, files: files.slice(0, 120) };
   }
 
   /**
@@ -3873,16 +4111,18 @@ export class CodexAcpBridge {
   /**
    * 向指定会话发送指令。当 wait=true 时会等待回合结束，但一旦遇到待审批请求或超时会提前返回，避免死锁。
    */
-  async sendPrompt({ sessionId, prompt, images = [], author = "user", wait = true, timeoutMs = 120000, expectedTurnId, intent }) {
+  async sendPrompt({ sessionId, prompt, images = [], mentions = [], author = "user", wait = true, timeoutMs = 120000, expectedTurnId, intent }) {
     const cleanImages = normalizeImageAttachments(images);
     const hasText = Boolean(prompt && String(prompt).trim());
-    if (!hasText && cleanImages.length === 0) {
-      throw new Error("prompt 或图片不能同时为空");
+    if (!hasText && cleanImages.length === 0 && (!Array.isArray(mentions) || mentions.length === 0)) {
+      throw new Error("prompt、图片或文件引用不能同时为空");
     }
     await this.loadPersistedIndex();
     await this._ensureFreshConnectionForAuthChange();
     const conn = await this.ensureConnected();
     const session = await this.ensureLiveSession(sessionId);
+    const baseCwd = session.worktree?.worktreePath || session.cwd || this.defaultCwd;
+    const cleanMentions = normalizeFileMentions(mentions, baseCwd);
     this.activeSessionId = session.sessionId;
 
     // 将当前回合固定到第二次异步检查，避免引导落入下一回合。
@@ -3890,14 +4130,18 @@ export class CodexAcpBridge {
       return { sessionId, turnId: expectedTurnId ?? null, status: "turn_already_finished", steered: false };
     }
     if (session.activeTurn) {
-      return this.steerSession({ sessionId, prompt, images: cleanImages, author,
+      return this.steerSession({ sessionId, prompt, images: cleanImages, mentions: cleanMentions, author,
         expectedTurnId: expectedTurnId ?? session.activeTurn?.turnId });
     }
 
     this._finalizeStreaming(session);
     const turnId = `turn_${Date.now()}_${++this.turnSeq}`;
     const startedAt = Date.now();
-    const displayText = hasText ? String(prompt) : `（附带 ${cleanImages.length} 张图片）`;
+    const displayText = hasText
+      ? String(prompt)
+      : cleanImages.length > 0
+        ? `（附带 ${cleanImages.length} 张图片）`
+        : `（引用 ${cleanMentions.length} 个文件）`;
     session.lastError = null;
     session.lastStopReason = null;
     session.lastTurnId = turnId;
@@ -3912,6 +4156,9 @@ export class CodexAcpBridge {
       kind: "user",
       author,
       text: displayText,
+      ...(cleanMentions.length > 0
+        ? { mentions: cleanMentions.map(({ name, path: p, relPath }) => ({ name, path: p, relPath })) }
+        : {}),
       ...(cleanImages.length > 0
         ? {
             images: cleanImages.map((img) => ({
@@ -3934,7 +4181,7 @@ export class CodexAcpBridge {
     const turnPromise = conn.agent
       .request(AGENT_METHODS.session_prompt, {
         sessionId: session.sessionId,
-        prompt: buildPromptBlocks(prompt, cleanImages),
+        prompt: buildPromptBlocks(prompt, cleanImages, cleanMentions),
       })
       .then((resp) => {
         // 断线或删除后的迟到回调不能覆盖新回合或重新创建旧事件文件。
@@ -4057,15 +4304,21 @@ export class CodexAcpBridge {
   /**
    * 在回合运行中途发送插话引导。
    */
-  async steerSession({ sessionId, prompt, images = [], author = "user", expectedTurnId, strictIdle = false }) {
+  async steerSession({ sessionId, prompt, images = [], mentions = [], author = "user", expectedTurnId, strictIdle = false }) {
     const cleanImages = normalizeImageAttachments(images);
     const hasText = Boolean(prompt && String(prompt).trim());
-    if (!hasText && cleanImages.length === 0) {
-      throw new Error("插话内容或图片不能同时为空");
+    if (!hasText && cleanImages.length === 0 && (!Array.isArray(mentions) || mentions.length === 0)) {
+      throw new Error("插话内容、图片或文件引用不能同时为空");
     }
     const conn = await this.ensureConnected();
     const session = await this.ensureLiveSession(sessionId);
-    const displayText = hasText ? String(prompt) : `（附带 ${cleanImages.length} 张图片）`;
+    const baseCwd = session.worktree?.worktreePath || session.cwd || this.defaultCwd;
+    const cleanMentions = normalizeFileMentions(mentions, baseCwd);
+    const displayText = hasText
+      ? String(prompt)
+      : cleanImages.length > 0
+        ? `（附带 ${cleanImages.length} 张图片）`
+        : `（引用 ${cleanMentions.length} 个文件）`;
     const turnId = session.activeTurn?.turnId;
     if (!turnId || (expectedTurnId && turnId !== expectedTurnId)) {
       return { sessionId, turnId: expectedTurnId ?? null, steered: false, status: "turn_already_finished" };
@@ -4080,6 +4333,9 @@ export class CodexAcpBridge {
       author,
       steering: true,
       text: displayText,
+      ...(cleanMentions.length > 0
+        ? { mentions: cleanMentions.map(({ name, path: p, relPath }) => ({ name, path: p, relPath })) }
+        : {}),
       ...(cleanImages.length > 0
         ? {
             images: cleanImages.map((img) => ({
@@ -4094,7 +4350,7 @@ export class CodexAcpBridge {
     session.timeline.push(item);
     try {
       const reply = await conn.agent.request("_session/steering", {
-        sessionId, prompt: buildPromptBlocks(prompt, cleanImages),
+        sessionId, prompt: buildPromptBlocks(prompt, cleanImages, cleanMentions),
         ...(strictIdle && { _meta: { steering: { idleBehavior: "promptRequired" } } }),
       });
       if (reply?.outcome === "promptRequired") {

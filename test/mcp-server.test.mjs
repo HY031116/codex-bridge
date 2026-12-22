@@ -408,8 +408,16 @@ test("三成员真实工作树和回环看板唤醒，主工具与面板均不�
   const tools = (await client.listTools()).tools;
   assert.deepEqual(tools.find(x=>x.name==="codex_app_swarm")?._meta.ui.visibility,["app"]);
   assert.deepEqual(tools.find(x=>x.name==="codex_app_read_image")?._meta.ui.visibility,["app"]);
+  assert.deepEqual(tools.find(x=>x.name==="codex_app_list_files")?._meta.ui.visibility,["app"]);
+  assert.deepEqual(tools.find(x=>x.name==="codex_app_workspace_changes")?._meta.ui.visibility,["app"]);
   const appHtml = await fs.readFile(path.join(process.cwd(), "ui", "dist", "app.html"), "utf-8");
   assert.match(appHtml, /codex_app_read_image/);
+  assert.match(appHtml, /codex_app_list_files/);
+  assert.match(appHtml, /codex_app_workspace_changes/);
+  assert.match(appHtml, /changesDrawer/);
+  assert.match(appHtml, /fastModePill/);
+  assert.match(appHtml, /timelineSearchBar/);
+  assert.match(appHtml, /archiveSessionBtn/);
   assert.match(appHtml, /generated-images-grid/);
   assert.match(appHtml, /md-inline-img/);
   assert.match(appHtml, /swarmReqStrip/);
@@ -425,6 +433,12 @@ test("三成员真实工作树和回环看板唤醒，主工具与面板均不�
   await fs.writeFile(imgTarget, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"));
   const readImgRes = await client.callTool({ name: "codex_app_read_image", arguments: { path: imgTarget } });
   assert.match(readImgRes.structuredContent.image.dataUrl, /^data:image\/png;base64,/);
+  const filesToolRes = await client.callTool({ name: "codex_app_list_files", arguments: { cwd, query: "sample-output" } });
+  assert.equal(filesToolRes.structuredContent.files.some((f) => f.relPath === "sample-output.png"), true);
+  const changesToolRes = await client.callTool({ name: "codex_app_workspace_changes", arguments: { cwd } });
+  assert.equal(changesToolRes.structuredContent.isGitRepo, true);
+  assert.equal(changesToolRes.structuredContent.files.some((f) => f.path === "sample-output.png"), true);
+  await assert.rejects(bridge.getWorkspaceChanges({ cwd, file: "../outside.txt" }), /无权读取/);
   const call = async (name,args={}) => {
     const r = await client.callTool({name:"codex_"+name,arguments:args});
     assert.ok(!r.isError,r.content[0].text);

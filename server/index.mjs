@@ -414,6 +414,16 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
           )
           .optional()
           .describe("Optional pasted or attached images for Codex"),
+        mentions: z
+          .array(
+            z.object({
+              name: z.string().optional(),
+              path: z.string().optional(),
+              uri: z.string().optional(),
+            }),
+          )
+          .optional()
+          .describe("Optional workspace file references sent as ACP resource_link blocks"),
         author: z.enum(["model", "user"]).optional().describe("Who sent this prompt"),
         wait: z
           .boolean()
@@ -478,6 +488,7 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
         intent: args.intent,
         prompt: args.prompt || "",
         images: args.images || [],
+        mentions: args.mentions || [],
         author: args.author || "model",
         wait: args.wait ?? false,
         timeoutMs: args.timeoutMs ?? 120000,
@@ -1005,8 +1016,18 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
       title: "Manage Codex Projects",
       description: "Add, remove, or toggle collapse state for a project directory.",
       inputSchema: z.object({
-        action: z.enum(["add", "remove", "toggle_collapse", "set_defaults", "unhide", "clear_defaults"]),
-        cwd: z.string(),
+        action: z.enum([
+          "add",
+          "remove",
+          "toggle_collapse",
+          "set_defaults",
+          "unhide",
+          "clear_defaults",
+          "archive_session",
+          "unarchive_session",
+        ]),
+        cwd: z.string().optional(),
+        sessionId: z.string().optional(),
         defaults: z.record(z.string(), z.any()).optional(),
       }),
       _meta: { ui: { visibility: ["app"] } },
@@ -1036,16 +1057,74 @@ export function createCodexBridgeServer({ bridge, defaultCwd } = {}) {
             }),
           )
           .optional(),
+        mentions: z
+          .array(
+            z.object({
+              name: z.string().optional(),
+              path: z.string().optional(),
+              uri: z.string().optional(),
+            }),
+          )
+          .optional(),
       }),
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ sessionId, prompt, images, expectedTurnId }) => {
+    async ({ sessionId, prompt, images, mentions, expectedTurnId }) => {
       const res = await activeBridge.steerSession({
         sessionId,
         expectedTurnId,
         prompt: prompt || "",
         images: images || [],
+        mentions: mentions || [],
         author: "user",
+      });
+      return okResult("ok", res);
+    },
+  );
+
+  server.registerTool(
+    "codex_app_list_files",
+    {
+      title: "List Workspace Files",
+      description: "Search files in the active session workspace for @ mentions in the Codex UI.",
+      inputSchema: z.object({
+        sessionId: z.string().optional(),
+        cwd: z.string().optional(),
+        query: z.string().optional(),
+        limit: z.number().int().positive().max(120).optional(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ sessionId, cwd, query, limit }) => {
+      const ws = await resolveWorkspaceContext();
+      const res = await activeBridge.listWorkspaceFiles({
+        sessionId: sessionId || activeBridge.activeSessionId,
+        cwd: cwd || ws.defaultCwd,
+        query,
+        limit,
+      });
+      return okResult("ok", res);
+    },
+  );
+
+  server.registerTool(
+    "codex_app_workspace_changes",
+    {
+      title: "Workspace Git Changes",
+      description: "Read git status and file diffs for the active session workspace or worktree.",
+      inputSchema: z.object({
+        sessionId: z.string().optional(),
+        cwd: z.string().optional(),
+        file: z.string().optional(),
+      }),
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ sessionId, cwd, file }) => {
+      const ws = await resolveWorkspaceContext();
+      const res = await activeBridge.getWorkspaceChanges({
+        sessionId: sessionId || activeBridge.activeSessionId,
+        cwd: cwd || ws.defaultCwd,
+        file,
       });
       return okResult("ok", res);
     },

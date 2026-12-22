@@ -1912,6 +1912,166 @@
         opacity: 1;
       }
 
+      /* @ 文件引用芯片、Fast 快捷开关、会话搜索条与 Git 改动抽屉 */
+      .mention-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 22px;
+        padding: 0 7px;
+        border-radius: 6px;
+        border: 1px solid rgba(96, 165, 250, 0.32);
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-family: var(--mono);
+        font-size: 11px;
+      }
+      .mention-chip button {
+        border: none;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+        padding: 0;
+        font-size: 12px;
+        line-height: 1;
+        opacity: 0.75;
+      }
+      .mention-chip button:hover {
+        opacity: 1;
+      }
+      .user-mentions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        margin-bottom: 5px;
+      }
+      .fast-pill {
+        height: 24px;
+        padding: 0 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border-1);
+        background: transparent;
+        color: var(--fg-3);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        cursor: pointer;
+        transition: all 0.14s ease;
+      }
+      .fast-pill:hover {
+        color: var(--fg-1);
+        background: var(--bg-hover);
+      }
+      .fast-pill.on {
+        color: var(--warn);
+        border-color: rgba(251, 191, 36, 0.45);
+        background: var(--warn-soft);
+      }
+      .changes-btn {
+        height: 26px;
+        padding: 0 8px;
+        border-radius: 7px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--fg-2);
+        font-family: inherit;
+        font-size: 11.5px;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        cursor: pointer;
+      }
+      .changes-btn:hover,
+      .changes-btn.active {
+        background: var(--bg-hover);
+        color: var(--fg-1);
+        border-color: var(--border-1);
+      }
+      .changes-badge {
+        min-width: 15px;
+        height: 15px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-size: 10px;
+        font-variant-numeric: tabular-nums;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .changes-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        max-height: 200px;
+        overflow-y: auto;
+      }
+      .changes-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 5px 8px;
+        border-radius: 7px;
+        border: 1px solid var(--border-2);
+        background: var(--bg-main);
+        color: var(--fg-1);
+        font-family: var(--mono);
+        font-size: 11px;
+        cursor: pointer;
+        text-align: left;
+      }
+      .changes-row:hover,
+      .changes-row.active {
+        border-color: var(--ring);
+        background: var(--bg-hover);
+      }
+      .changes-code {
+        font-weight: 700;
+        width: 18px;
+        text-align: center;
+        flex-shrink: 0;
+        color: var(--warn);
+      }
+      .changes-code.add { color: var(--ok); }
+      .changes-code.del { color: var(--err); }
+      .changes-diff-preview {
+        margin-top: 6px;
+        max-height: 220px;
+        overflow: auto;
+        border-radius: 8px;
+        border: 1px solid var(--border-1);
+        background: var(--bg-code);
+        font-family: var(--mono);
+        font-size: 11px;
+        line-height: 1.48;
+      }
+      .timeline-search-bar {
+        display: none;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 14px;
+        border-bottom: 1px solid var(--border-2);
+        background: var(--bg-side);
+        flex-shrink: 0;
+      }
+      .timeline-search-bar.open {
+        display: flex;
+      }
+      .search-hit {
+        outline: 1px solid rgba(96, 165, 250, 0.55);
+        background: rgba(96, 165, 250, 0.08);
+        border-radius: 10px;
+      }
+      .search-hit-active {
+        outline: 2px solid var(--accent);
+        background: rgba(96, 165, 250, 0.14);
+      }
+
       /* 运行中底部呼吸指示 */
       .live-indicator {
         display: inline-flex;
@@ -3175,6 +3335,16 @@
 
           <div class="main-header-right">
             <button id="headerQuotaPill" class="header-quota-pill" type="button" style="display:none" title="Codex 剩余额度（点击刷新）"></button>
+            <button id="timelineSearchToggleBtn" class="icon-btn" type="button" title="搜索当前会话消息 (Ctrl+F)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+            </button>
+            <button id="changesToggleBtn" class="changes-btn" type="button" title="查看工作区 Git 改动与 Diff">
+              <span>改动</span>
+              <span id="changesCountBadge" class="changes-badge" style="display:none">0</span>
+            </button>
             <button id="autoHandoffBtn" class="header-handoff-btn" type="button" title="自动回传：Codex 完成后自动将结果交棒回当前 Antigravity 对话">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
@@ -3223,9 +3393,36 @@
             <div id="extraConfigControls"></div>
             <div class="actions-row">
               <button id="forkSessionBtn" type="button" class="btn">分叉分支</button>
+              <button id="archiveSessionBtn" type="button" class="btn">归档会话</button>
               <button id="deleteSessionBtn" type="button" class="btn danger">彻底删除</button>
             </div>
           </div>
+        </div>
+
+        <!-- 工作区 Git 改动与 Diff 抽屉 -->
+        <div id="changesDrawer" class="drawer">
+          <div class="drawer-inner">
+            <div class="drawer-head">
+              <span id="changesDrawerTitle">工作区改动</span>
+              <div style="display:flex;align-items:center;gap:4px">
+                <button id="changesRefreshBtn" type="button" class="btn ghost">刷新</button>
+                <button id="changesCompactBtn" type="button" class="btn ghost" title="一键发送 /compact 压缩上下文">压缩</button>
+                <button id="changesReviewBtn" type="button" class="btn primary" style="height:24px;font-size:11px;padding:0 9px">审查改动</button>
+                <button id="changesCloseBtn" type="button" class="btn ghost">关闭</button>
+              </div>
+            </div>
+            <div id="changesList" class="changes-list"></div>
+            <div id="changesDiffPreview" class="changes-diff-preview" style="display:none"></div>
+          </div>
+        </div>
+
+        <!-- 会话内搜索条 (Ctrl+F) -->
+        <div id="timelineSearchBar" class="timeline-search-bar">
+          <input id="timelineSearchInput" class="side-input" type="text" placeholder="搜索当前会话消息… (Enter 下一条，Esc 关闭)" style="flex:1" />
+          <span id="timelineSearchCount" class="hint" style="min-width:44px;text-align:right"></span>
+          <button id="timelineSearchPrevBtn" type="button" class="btn ghost" style="height:24px;padding:0 7px">↑</button>
+          <button id="timelineSearchNextBtn" type="button" class="btn ghost" style="height:24px;padding:0 7px">↓</button>
+          <button id="timelineSearchCloseBtn" type="button" class="btn ghost" style="height:24px;padding:0 7px">×</button>
         </div>
 
         <div id="swarmBackBar" class="swarm-back-bar" style="display:none">
@@ -3303,6 +3500,12 @@
                     <line x1="15" y1="4" x2="9" y2="20"></line>
                   </svg>
                 </button>
+                <button id="mentionBtn" class="icon-btn" type="button" title="引用工作区文件 (@)">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="4"></circle>
+                    <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"></path>
+                  </svg>
+                </button>
                 <button id="imageAttachBtn" class="icon-btn" type="button" title="附带图片（也支持 Ctrl+V 直接粘贴截图）">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                     <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
@@ -3329,6 +3532,7 @@
 
               <div class="composer-right">
                 <span id="usageText" class="hint"></span>
+                <button id="fastModePill" class="fast-pill" type="button" style="display:none" title="切换 Fast mode 极速响应">⚡ Fast</button>
                 <button id="modelPickerBtn" class="picker-pill" type="button" style="display:none" title="切换模型">
                   <span id="modelPickerLabel" class="picker-pill-text"></span>
                   <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;opacity:0.65">

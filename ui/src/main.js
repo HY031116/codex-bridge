@@ -17,8 +17,11 @@ const FALLBACK_SLASH_COMMANDS = [
   { name: "review-branch", description: "审查当前分支相对主分支的改动" },
   { name: "review-commit", description: "审查最近一次提交的改动" },
   { name: "compact", description: "压缩当前 Codex 会话上下文" },
+  { name: "plan", description: "进入或查看当前执行计划" },
+  { name: "goal", description: "查看或设定当前会话目标" },
   { name: "status", description: "查看当前会话与认证状态" },
   { name: "skills", description: "列出 Codex 可用技能" },
+  { name: "mcp", description: "查看已连接的 MCP 服务" },
 ];
 
 const MODE_META = {
@@ -150,7 +153,27 @@ const el = {
   promptInput: document.getElementById("promptInput"),
   imageFileInput: document.getElementById("imageFileInput"),
   slashBtn: document.getElementById("slashBtn"),
+  mentionBtn: document.getElementById("mentionBtn"),
   imageAttachBtn: document.getElementById("imageAttachBtn"),
+  timelineSearchToggleBtn: document.getElementById("timelineSearchToggleBtn"),
+  changesToggleBtn: document.getElementById("changesToggleBtn"),
+  changesCountBadge: document.getElementById("changesCountBadge"),
+  changesDrawer: document.getElementById("changesDrawer"),
+  changesDrawerTitle: document.getElementById("changesDrawerTitle"),
+  changesRefreshBtn: document.getElementById("changesRefreshBtn"),
+  changesCompactBtn: document.getElementById("changesCompactBtn"),
+  changesReviewBtn: document.getElementById("changesReviewBtn"),
+  changesCloseBtn: document.getElementById("changesCloseBtn"),
+  changesList: document.getElementById("changesList"),
+  changesDiffPreview: document.getElementById("changesDiffPreview"),
+  timelineSearchBar: document.getElementById("timelineSearchBar"),
+  timelineSearchInput: document.getElementById("timelineSearchInput"),
+  timelineSearchCount: document.getElementById("timelineSearchCount"),
+  timelineSearchPrevBtn: document.getElementById("timelineSearchPrevBtn"),
+  timelineSearchNextBtn: document.getElementById("timelineSearchNextBtn"),
+  timelineSearchCloseBtn: document.getElementById("timelineSearchCloseBtn"),
+  archiveSessionBtn: document.getElementById("archiveSessionBtn"),
+  fastModePill: document.getElementById("fastModePill"),
   projectPickerBtn: document.getElementById("projectPickerBtn"),
   projectPickerLabel: document.getElementById("projectPickerLabel"),
   modePickerBtn: document.getElementById("modePickerBtn"),
@@ -211,6 +234,18 @@ const state = {
   currentAccountId: null,
   otherAccountCount: 0,
   showOtherAccountSessions: false,
+  showArchivedSessions: false,
+  pendingMentions: [],
+  mentionResults: [],
+  mentionHighlightIdx: 0,
+  mentionQuery: "",
+  mentionTimer: null,
+  changesOpen: false,
+  changesData: null,
+  changesSelectedFile: "",
+  searchOpen: false,
+  searchQuery: "",
+  searchHitIdx: 0,
   authStale: false,
   codexBinaryVersion: null,
   codexBinaryPath: null,
@@ -1237,9 +1272,14 @@ function renderSidebar() {
   const hiddenSet = new Set((state.projectPrefs.hiddenProjects || []).map(pathKey));
   const pluginKey = state.pluginRoot ? pathKey(state.pluginRoot) : "";
 
-  const accountScopedSessions = state.showOtherAccountSessions
+  const archivedSet = new Set(state.projectPrefs.archivedSessions || []);
+  const accountScopedAll = state.showOtherAccountSessions
     ? state.sessions
     : state.sessions.filter((s) => !s.isOtherAccount);
+  const archivedTotal = accountScopedAll.filter((s) => archivedSet.has(s.sessionId)).length;
+  const accountScopedSessions = state.showArchivedSessions
+    ? accountScopedAll
+    : accountScopedAll.filter((s) => !archivedSet.has(s.sessionId));
   const otherAccountTotal = Math.max(
     state.otherAccountCount || 0,
     state.sessions.filter((s) => s.isOtherAccount).length,
@@ -1280,6 +1320,8 @@ function renderSidebar() {
     hidden: [...hiddenSet].sort(),
     expanded: [...state.expandedProjectGroups].sort(),
     showOther: state.showOtherAccountSessions,
+    showArchived: state.showArchivedSessions,
+    archivedTotal,
     otherTotal: otherAccountTotal,
     editing: state.editingSessionId || "",
     menu: state.menuSessionId || "",
@@ -1419,6 +1461,18 @@ function renderSidebar() {
               String(s.cwd || "").toLowerCase().includes(query)),
         ).length
       : 0;
+  const archivedToggleHtml =
+    archivedTotal > 0 || state.showArchivedSessions
+      ? `
+        <div class="other-acct-toggle-wrap">
+          <button id="toggleArchivedBtn" type="button" class="other-acct-toggle-btn ${state.showArchivedSessions ? "active" : ""}" title="查看或恢复已归档的会话">
+            <span>${state.showArchivedSessions ? "隐藏已归档" : `显示已归档 (${archivedTotal})`}</span>
+            <span>${state.showArchivedSessions ? "已展开" : "归档"}</span>
+          </button>
+        </div>
+      `
+      : "";
+
   const otherAcctToggleHtml =
     otherAccountTotal > 0 || state.showOtherAccountSessions
       ? `
@@ -1492,6 +1546,7 @@ function renderSidebar() {
         ? `<div class="side-section-head"><span class="side-section-label">其他会话</span></div>${recentRows}`
         : ""
     }
+    ${archivedToggleHtml}
     ${otherAcctToggleHtml}
   `;
   el.sidebarList.scrollTop = prevScrollTop;
@@ -1663,6 +1718,21 @@ function renderHeaderAndControls() {
   } else {
     el.effortPickerBtn.style.display = "none";
   }
+
+  if (el.fastModePill) {
+    const fastOpt = (!isDraft && Array.isArray(s?.configOptions) ? s.configOptions : state.defaultConfigOptions || []).find(
+      (o) => o.id === "fast-mode" || o.category === "speed",
+    );
+    if (fastOpt) {
+      const fastOn = fastOpt.type === "boolean" ? fastOpt.currentValue === true : fastOpt.currentValue === "on" || fastOpt.currentValue === "fast";
+      el.fastModePill.style.display = "inline-flex";
+      el.fastModePill.classList.toggle("on", fastOn);
+      el.fastModePill.disabled = isOtherAcct;
+      el.fastModePill.title = fastOn ? "Fast mode 已开启（点击关闭）" : "Fast mode 已关闭（点击开启）";
+    } else {
+      el.fastModePill.style.display = "none";
+    }
+  }
 }
 
 function renderConfigDrawer() {
@@ -1671,6 +1741,11 @@ function renderConfigDrawer() {
   el.renameApplyBtn.disabled = !hasSession;
   el.forkSessionBtn.disabled = !hasSession;
   el.deleteSessionBtn.disabled = !hasSession;
+  if (el.archiveSessionBtn) {
+    el.archiveSessionBtn.disabled = !hasSession;
+    const isArchived = hasSession && (state.projectPrefs.archivedSessions || []).includes(s.sessionId);
+    el.archiveSessionBtn.textContent = isArchived ? "取消归档" : "归档会话";
+  }
 
   const extra = [];
   if (hasSession && Array.isArray(s.configOptions)) {
@@ -2204,10 +2279,19 @@ function renderTimeline() {
               )
               .join("")}</div>`
           : "";
+      const mentionsHtml =
+        Array.isArray(item.mentions) && item.mentions.length > 0
+          ? `<div class="user-mentions">${item.mentions
+              .map(
+                (m) =>
+                  `<button type="button" class="mention-chip" data-open-file="${escapeHtml(m.path || m.relPath || m.name)}" title="${escapeHtml(m.path || m.name)}" style="cursor:pointer">@${escapeHtml(m.name || m.relPath)}</button>`,
+              )
+              .join("")}</div>`
+          : "";
       renderedChunks.push(`
         <div class="user-turn">
           ${metaParts.length ? `<div class="user-meta">${metaParts.join(" · ")}</div>` : ""}
-          <div class="${cls}">${imgsHtml}${renderMarkdownLite(item.text)}</div>
+          <div class="${cls}">${mentionsHtml}${imgsHtml}${renderMarkdownLite(item.text)}</div>
           ${item.text ? `<div class="user-actions"><button type="button" class="mini-icon-btn" data-copy-id="${userCopyId}" title="复制">${copySvg}</button><button type="button" class="mini-btn" data-edit-prompt="${userCopyId}" title="回填到输入框修改重发">编辑重发</button></div>` : ""}
         </div>
       `);
@@ -3844,6 +3928,7 @@ async function openSettingsModal() {
 function setConfigOpen(open) {
   el.configDrawer.classList.toggle("open", open);
   el.configToggleBtn.classList.toggle("active", open);
+  if (open && state.changesOpen) toggleChangesDrawer(false);
 }
 
 function closeMobileSidebar() {
@@ -3885,6 +3970,7 @@ function startNewDraft(cwd = state.defaultCwd, manual = false) {
   state.activeSessionId = null;
   state.session = null;
   state.optimisticUserText = null;
+  state.pendingMentions = [];
   state.runStartedAt = null;
   state.lastPermSignature = "";
   state.respondingPermissionId = null;
@@ -3893,6 +3979,7 @@ function startNewDraft(cwd = state.defaultCwd, manual = false) {
   state.lastRenderedSignature = "";
   setConfigOpen(false);
   closeMobileSidebar();
+  renderComposerAttachments();
   render();
   restorePromptDraft("__draft__");
   el.promptInput.focus();
@@ -4103,6 +4190,11 @@ function openThreadContextMenu(sessionId, anchorEl) {
       onSelect: () => performFork(sessionId),
     });
   }
+  const isArchived = (state.projectPrefs.archivedSessions || []).includes(sessionId);
+  items.push({
+    label: isArchived ? "取消归档" : "归档会话",
+    onSelect: () => performToggleArchive(sessionId, !isArchived),
+  });
   items.push({ separator: true });
   items.push({
     label: "彻底删除",
@@ -4231,9 +4323,45 @@ if (el.lightboxCloseBtn) {
   el.lightboxCloseBtn.onclick = closeImageLightbox;
 }
 
+async function performToggleArchive(sessionId, archive = true) {
+  if (!sessionId || !state.connected) return;
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_manage_project",
+      arguments: {
+        action: archive ? "archive_session" : "unarchive_session",
+        sessionId,
+      },
+    });
+    if (res?.structuredContent?.projectPrefs) {
+      state.projectPrefs = res.structuredContent.projectPrefs;
+    }
+    if (archive && state.activeSessionId === sessionId && !state.showArchivedSessions) {
+      const archivedSet = new Set(state.projectPrefs.archivedSessions || []);
+      const next = state.sessions.find((s) => !s.isOtherAccount && !archivedSet.has(s.sessionId));
+      state.activeSessionId = next?.sessionId || null;
+      state.draftingNew = !state.activeSessionId;
+      state.session = null;
+      state.lastRenderedSignature = "";
+    }
+    showToast(archive ? "已归档会话（可在侧栏底部「显示已归档」找回）" : "已恢复归档会话");
+    renderSidebar();
+    render();
+  } catch (err) {
+    showToast(err?.message || "归档操作失败");
+  }
+}
+
 document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && !state.activeSwarmId) {
+    e.preventDefault();
+    toggleTimelineSearch(true);
+    return;
+  }
   if (e.key === "Escape") {
     closePopover();
+    if (state.searchOpen) toggleTimelineSearch(false);
+    if (state.changesOpen) toggleChangesDrawer(false);
     if (el.imageLightboxModal?.classList.contains("open")) {
       closeImageLightbox();
     }
@@ -4472,6 +4600,12 @@ el.sidebarList.addEventListener("focusout", async (e) => {
 el.sidebarList.onclick = async (e) => {
   if (e.target.closest("[data-inline-rename]")) return;
 
+  if (e.target.closest("#toggleArchivedBtn")) {
+    state.showArchivedSessions = !state.showArchivedSessions;
+    renderSidebar();
+    return;
+  }
+
   if (e.target.closest("#toggleOtherAccountsBtn")) {
     state.showOtherAccountSessions = !state.showOtherAccountSessions;
     if (!state.showOtherAccountSessions && state.session?.isOtherAccount) {
@@ -4585,6 +4719,7 @@ el.sidebarList.onclick = async (e) => {
     state.swarmDrillSessionId = null;
     state.draftingNew = false;
     state.optimisticUserText = null;
+    state.pendingMentions = [];
     state.activeSessionId = sessionId;
     state.loadingSessionId = state.session?.sessionId === sessionId ? null : sessionId;
     state.runStartedAt = null;
@@ -4592,9 +4727,11 @@ el.sidebarList.onclick = async (e) => {
     state.respondingPermissionId = null;
     state.lastRenderedSignature = "";
     closeMobileSidebar();
+    renderComposerAttachments();
     renderSidebar();
     renderTimeline();
     restorePromptDraft(sessionId);
+    if (state.changesOpen) void refreshWorkspaceChanges();
     try {
       await fetchSnapshot(sessionId, { hydrate: true });
     } finally {
@@ -5074,6 +5211,13 @@ el.renameApplyBtn.onclick = async () => {
 };
 
 el.forkSessionBtn.onclick = () => state.activeSessionId && performFork(state.activeSessionId);
+if (el.archiveSessionBtn) {
+  el.archiveSessionBtn.onclick = () => {
+    if (!state.activeSessionId) return;
+    const isArchived = (state.projectPrefs.archivedSessions || []).includes(state.activeSessionId);
+    void performToggleArchive(state.activeSessionId, !isArchived);
+  };
+}
 
 let drawerDeleteArmed = false;
 el.deleteSessionBtn.onclick = async () => {
@@ -5307,13 +5451,24 @@ function autoResizePrompt() {
 
 function renderComposerAttachments() {
   if (!el.composerAttachments) return;
-  if (state.pendingImages.length === 0) {
+  const hasItems = state.pendingImages.length > 0 || state.pendingMentions.length > 0;
+  if (!hasItems) {
     el.composerAttachments.classList.remove("has-items");
     el.composerAttachments.innerHTML = "";
     return;
   }
   el.composerAttachments.classList.add("has-items");
-  el.composerAttachments.innerHTML = state.pendingImages
+  const mentionChips = state.pendingMentions
+    .map(
+      (m, idx) => `
+      <span class="mention-chip" title="${escapeHtml(m.path || m.relPath || m.name)}">
+        @${escapeHtml(m.name || m.relPath)}
+        <button type="button" data-remove-mention="${idx}" title="移除引用">×</button>
+      </span>
+    `,
+    )
+    .join("");
+  const imgChips = state.pendingImages
     .map(
       (img, idx) => `
       <div class="attach-chip" title="${escapeHtml(img.name || "图片")}">
@@ -5323,6 +5478,7 @@ function renderComposerAttachments() {
     `,
     )
     .join("");
+  el.composerAttachments.innerHTML = mentionChips + imgChips;
 }
 
 function readImageFileAsAttachment(file) {
@@ -5403,6 +5559,15 @@ if (el.scrollBottomBtn) {
 }
 if (el.composerAttachments) {
   el.composerAttachments.onclick = (e) => {
+    const rmMention = e.target.closest("[data-remove-mention]");
+    if (rmMention) {
+      const mIdx = Number(rmMention.getAttribute("data-remove-mention"));
+      if (Number.isInteger(mIdx) && mIdx >= 0 && mIdx < state.pendingMentions.length) {
+        state.pendingMentions.splice(mIdx, 1);
+        renderComposerAttachments();
+      }
+      return;
+    }
     const rm = e.target.closest("[data-remove-img]");
     if (!rm) return;
     const idx = Number(rm.getAttribute("data-remove-img"));
@@ -5474,10 +5639,266 @@ el.promptInput.oninput = () => {
   if (val.startsWith("/") && !val.includes(" ") && !val.includes("\n")) {
     state.slashHighlightIdx = 0;
     openSlashPopover(el.promptInput, val);
-  } else if (state.activePopoverKey === "slash-picker") {
-    closePopover();
+  } else {
+    const mentionMatch = val.match(/(?:^|\s)@([^\s@]*)$/);
+    if (mentionMatch) {
+      scheduleMentionSearch(mentionMatch[1] || "");
+    } else if (state.activePopoverKey === "slash-picker" || state.activePopoverKey === "mention-picker") {
+      closePopover();
+    }
   }
 };
+
+function insertSelectedMention(file) {
+  if (!file) return;
+  const val = el.promptInput?.value || "";
+  el.promptInput.value = val.replace(/(^|\s)@([^\s@]*)$/, "$1");
+  autoResizePrompt();
+  saveCurrentPromptDraft();
+  if (!state.pendingMentions.some((m) => m.path === file.path)) {
+    state.pendingMentions.push({ name: file.name, relPath: file.relPath, path: file.path });
+    renderComposerAttachments();
+  }
+  closePopover();
+  el.promptInput?.focus();
+}
+
+function renderMentionPopover() {
+  const list = state.mentionResults || [];
+  if (list.length === 0) {
+    closePopover();
+    return;
+  }
+  if (state.mentionHighlightIdx >= list.length) state.mentionHighlightIdx = 0;
+  openPopover({
+    key: "mention-picker",
+    anchorEl: el.promptInput,
+    title: "引用工作区文件 (@)",
+    items: list.map((f) => ({
+      value: f.path,
+      label: `@${f.name}`,
+      sub: f.relPath,
+      onSelect: () => insertSelectedMention(f),
+    })),
+    preferUp: true,
+    highlightIdx: state.mentionHighlightIdx,
+  });
+}
+
+function scheduleMentionSearch(query) {
+  state.mentionQuery = query;
+  if (state.mentionTimer) clearTimeout(state.mentionTimer);
+  state.mentionTimer = setTimeout(async () => {
+    if (!state.connected) return;
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_list_files",
+        arguments: {
+          sessionId: state.activeSessionId || undefined,
+          cwd: state.draftingNew ? state.selectedCwd || state.defaultCwd || undefined : undefined,
+          query,
+          limit: 30,
+        },
+      });
+      if (state.mentionQuery !== query) return;
+      state.mentionResults = res?.structuredContent?.files || [];
+      state.mentionHighlightIdx = 0;
+      renderMentionPopover();
+    } catch {
+      // 忽略瞬时搜索失败
+    }
+  }, 120);
+}
+
+function toggleTimelineSearch(open) {
+  state.searchOpen = Boolean(open);
+  el.timelineSearchBar?.classList.toggle("open", state.searchOpen);
+  if (state.searchOpen) {
+    el.timelineSearchInput?.focus();
+    el.timelineSearchInput?.select();
+    applyTimelineSearch();
+  } else {
+    state.searchQuery = "";
+    if (el.timelineSearchInput) el.timelineSearchInput.value = "";
+    applyTimelineSearch();
+  }
+}
+
+function applyTimelineSearch(delta = 0) {
+  const q = String(el.timelineSearchInput?.value || "").trim().toLowerCase();
+  state.searchQuery = q;
+  const nodes = Array.from(el.timeline?.querySelectorAll(".user-turn, .assistant-turn, .activity-row, .activity-group") || []);
+  for (const n of nodes) n.classList.remove("search-hit", "search-hit-active");
+  if (!q) {
+    if (el.timelineSearchCount) el.timelineSearchCount.textContent = "";
+    return;
+  }
+  const hits = nodes.filter((n) => String(n.textContent || "").toLowerCase().includes(q));
+  for (const h of hits) h.classList.add("search-hit");
+  if (hits.length === 0) {
+    if (el.timelineSearchCount) el.timelineSearchCount.textContent = "0/0";
+    return;
+  }
+  state.searchHitIdx = ((state.searchHitIdx + delta) % hits.length + hits.length) % hits.length;
+  const active = hits[state.searchHitIdx];
+  active.classList.add("search-hit-active");
+  active.scrollIntoView({ block: "center", behavior: "smooth" });
+  if (el.timelineSearchCount) el.timelineSearchCount.textContent = `${state.searchHitIdx + 1}/${hits.length}`;
+}
+
+async function refreshWorkspaceChanges(selectedFile = "") {
+  if (!state.connected) return;
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_workspace_changes",
+      arguments: {
+        sessionId: state.activeSessionId || undefined,
+        cwd: state.draftingNew ? state.selectedCwd || state.defaultCwd || undefined : undefined,
+        ...(selectedFile ? { file: selectedFile } : {}),
+      },
+    });
+    const data = res?.structuredContent;
+    if (!data) return;
+    if (selectedFile) {
+      if (el.changesDiffPreview) {
+        el.changesDiffPreview.style.display = "block";
+        const diffLines = String(data.diff || "").split(/\r?\n/).map((line) => {
+          if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-line-add">${escapeHtml(line)}</span>`;
+          if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-line-del">${escapeHtml(line)}</span>`;
+          if (line.startsWith("@@") || line.startsWith("diff ") || line.startsWith("---") || line.startsWith("+++")) {
+            return `<span class="diff-line-hdr">${escapeHtml(line)}</span>`;
+          }
+          return `<span style="display:block;padding:0 4px;color:var(--fg-2)">${escapeHtml(line)}</span>`;
+        });
+        el.changesDiffPreview.innerHTML = diffLines.join("") || `<div class="hint" style="padding:8px">无差异内容</div>`;
+      }
+      return;
+    }
+    state.changesData = data;
+    const files = data.files || [];
+    if (el.changesCountBadge) {
+      el.changesCountBadge.style.display = files.length > 0 ? "inline-flex" : "none";
+      el.changesCountBadge.textContent = String(files.length);
+    }
+    if (el.changesDrawerTitle) {
+      el.changesDrawerTitle.textContent = data.isGitRepo
+        ? `工作区改动${data.branch ? ` · ${data.branch}` : ""} (${files.length})`
+        : "工作区改动（非 Git 仓库）";
+    }
+    if (el.changesList) {
+      el.changesList.innerHTML = !data.isGitRepo
+        ? `<div class="hint">当前目录不是 Git 仓库。</div>`
+        : files.length === 0
+          ? `<div class="hint">工作区干净，暂无未提交改动。</div>`
+          : files
+              .map((f) => {
+                const codeCls = f.status.includes("?") || f.status.includes("A") ? "add" : f.status.includes("D") ? "del" : "";
+                const activeCls = state.changesSelectedFile === f.path ? "active" : "";
+                return `
+                  <button type="button" class="changes-row ${activeCls}" data-change-file="${escapeHtml(f.path)}">
+                    <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden">
+                      <span class="changes-code ${codeCls}">${escapeHtml(f.status)}</span>
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.path)}</span>
+                    </span>
+                    <span class="diff-card-stats">
+                      ${f.added ? `<span class="file-stat-add">+${f.added}</span>` : ""}
+                      ${f.removed ? `<span class="file-stat-del">-${f.removed}</span>` : ""}
+                    </span>
+                  </button>
+                `;
+              })
+              .join("");
+    }
+  } catch {
+    if (el.changesList) el.changesList.innerHTML = `<div class="hint">读取工作区改动失败</div>`;
+  }
+}
+
+function toggleChangesDrawer(open) {
+  state.changesOpen = Boolean(open);
+  el.changesDrawer?.classList.toggle("open", state.changesOpen);
+  el.changesToggleBtn?.classList.toggle("active", state.changesOpen);
+  if (state.changesOpen) {
+    setConfigOpen(false);
+    void refreshWorkspaceChanges();
+  } else if (el.changesDiffPreview) {
+    el.changesDiffPreview.style.display = "none";
+    state.changesSelectedFile = "";
+  }
+}
+
+if (el.mentionBtn) {
+  el.mentionBtn.onclick = () => {
+    const cur = el.promptInput.value || "";
+    if (!/(?:^|\s)@$/.test(cur)) {
+      el.promptInput.value = cur + (cur && !/\s$/.test(cur) ? " @" : "@");
+    }
+    el.promptInput.focus();
+    scheduleMentionSearch("");
+  };
+}
+if (el.fastModePill) {
+  el.fastModePill.onclick = async () => {
+    const fastOpt = (!state.draftingNew && Array.isArray(state.session?.configOptions) ? state.session.configOptions : state.defaultConfigOptions || []).find(
+      (o) => o.id === "fast-mode" || o.category === "speed",
+    );
+    if (!fastOpt) return;
+    const isOn = fastOpt.type === "boolean" ? fastOpt.currentValue === true : fastOpt.currentValue === "on" || fastOpt.currentValue === "fast";
+    const nextVal = fastOpt.type === "boolean" ? !isOn : isOn ? "off" : "on";
+    if (!state.draftingNew && state.activeSessionId) {
+      await applyLiveConfig({ configId: fastOpt.id, value: nextVal });
+      showToast(isOn ? "已关闭 Fast mode" : "已开启 Fast mode");
+    } else {
+      showToast("发送首条消息创建会话后即可切换 Fast mode");
+    }
+  };
+}
+if (el.timelineSearchToggleBtn) el.timelineSearchToggleBtn.onclick = () => toggleTimelineSearch(!state.searchOpen);
+if (el.timelineSearchCloseBtn) el.timelineSearchCloseBtn.onclick = () => toggleTimelineSearch(false);
+if (el.timelineSearchPrevBtn) el.timelineSearchPrevBtn.onclick = () => applyTimelineSearch(-1);
+if (el.timelineSearchNextBtn) el.timelineSearchNextBtn.onclick = () => applyTimelineSearch(1);
+if (el.timelineSearchInput) {
+  el.timelineSearchInput.oninput = () => {
+    state.searchHitIdx = 0;
+    applyTimelineSearch(0);
+  };
+  el.timelineSearchInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      applyTimelineSearch(e.shiftKey ? -1 : 1);
+    } else if (e.key === "Escape") {
+      toggleTimelineSearch(false);
+    }
+  };
+}
+if (el.changesToggleBtn) el.changesToggleBtn.onclick = () => toggleChangesDrawer(!state.changesOpen);
+if (el.changesCloseBtn) el.changesCloseBtn.onclick = () => toggleChangesDrawer(false);
+if (el.changesRefreshBtn) el.changesRefreshBtn.onclick = () => void refreshWorkspaceChanges();
+if (el.changesCompactBtn) {
+  el.changesCompactBtn.onclick = () => {
+    toggleChangesDrawer(false);
+    void submitPrompt("/compact");
+  };
+}
+if (el.changesReviewBtn) {
+  el.changesReviewBtn.onclick = () => {
+    toggleChangesDrawer(false);
+    void submitPrompt("/review");
+  };
+}
+if (el.changesList) {
+  el.changesList.onclick = (e) => {
+    const row = e.target.closest("[data-change-file]");
+    if (!row) return;
+    const rel = row.getAttribute("data-change-file") || "";
+    if (!rel) return;
+    state.changesSelectedFile = rel;
+    for (const btn of el.changesList.querySelectorAll(".changes-row")) {
+      btn.classList.toggle("active", btn === row);
+    }
+    void refreshWorkspaceChanges(rel);
+  };
+}
 
 async function submitPrompt(overrideText, overrideImages = null) {
   if (state.submittingPrompt) return;
@@ -5488,7 +5909,8 @@ async function submitPrompt(overrideText, overrideImages = null) {
     : typeof overrideText === "string"
       ? []
       : [...state.pendingImages];
-  if (!text && imgs.length === 0) return;
+  const mentions = typeof overrideText === "string" ? [] : [...state.pendingMentions];
+  if (!text && imgs.length === 0 && mentions.length === 0) return;
   if (!state.connected) {
     showToast("尚未连接到 MCP 宿主");
     return;
@@ -5526,6 +5948,7 @@ async function submitPrompt(overrideText, overrideImages = null) {
           expectedTurnId: state.session.lastTurnId || undefined,
           prompt: text,
           ...(imgPayload.length > 0 ? { images: imgPayload } : {}),
+          ...(mentions.length > 0 ? { mentions } : {}),
         },
       });
       if (delivery?.isError || delivery?.structuredContent?.status === "turn_already_finished") {
@@ -5559,6 +5982,7 @@ async function submitPrompt(overrideText, overrideImages = null) {
           sessionId: targetId || undefined,
           prompt: text,
           ...(imgPayload.length > 0 ? { images: imgPayload } : {}),
+          ...(mentions.length > 0 ? { mentions } : {}),
           author: "user",
           wait: false,
         },
@@ -5569,6 +5993,7 @@ async function submitPrompt(overrideText, overrideImages = null) {
     }
     if (typeof overrideText !== "string") {
       state.pendingImages = [];
+      state.pendingMentions = [];
       renderComposerAttachments();
     }
     state.optimisticUserText = null;
@@ -5593,6 +6018,26 @@ async function submitPrompt(overrideText, overrideImages = null) {
 el.sendBtn.onclick = () => submitPrompt();
 el.promptInput.onkeydown = (e) => {
   if (isImeComposing(e)) return;
+  if (state.activePopoverKey === "mention-picker" && el.popoverMenu.classList.contains("open")) {
+    const list = state.mentionResults || [];
+    if (e.key === "ArrowDown" && list.length > 0) {
+      e.preventDefault();
+      state.mentionHighlightIdx = (state.mentionHighlightIdx + 1) % list.length;
+      renderMentionPopover();
+      return;
+    }
+    if (e.key === "ArrowUp" && list.length > 0) {
+      e.preventDefault();
+      state.mentionHighlightIdx = (state.mentionHighlightIdx - 1 + list.length) % list.length;
+      renderMentionPopover();
+      return;
+    }
+    if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) && list.length > 0) {
+      e.preventDefault();
+      insertSelectedMention(list[state.mentionHighlightIdx] || list[0]);
+      return;
+    }
+  }
   if (state.activePopoverKey === "slash-picker" && el.popoverMenu.classList.contains("open")) {
     const list = getFilteredSlashCommands(el.promptInput.value);
     if (e.key === "ArrowDown") {

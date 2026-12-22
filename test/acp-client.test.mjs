@@ -1421,3 +1421,45 @@ test("CodexAcpBridge 捕获终端输出流、退出码、上下文压缩、新�
   assert.match(noticeItem.text, /接近上限/);
   assert.equal(session.title, "自动生成的新标题");
 });
+
+test("CodexAcpBridge 支持 @ 文件引用透传、工作区文件枚举与会话归档持久化", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-bridge-native-"));
+  const dataDir = path.join(root, "data");
+  const cwd = path.join(root, "workspace");
+  await fs.mkdir(path.join(cwd, "src"), { recursive: true });
+  await fs.mkdir(path.join(cwd, "node_modules", "pkg"), { recursive: true });
+  await fs.writeFile(path.join(cwd, "src", "player.ts"), "export const hp = 100;\n", "utf-8");
+  await fs.writeFile(path.join(cwd, "node_modules", "pkg", "ignored.js"), "ignored", "utf-8");
+
+  const harness = createInMemoryAcpHarness();
+  const bridge = new CodexAcpBridge({ dataDir, defaultCwd: cwd, createStream: harness.createStream });
+  t.after(async () => {
+    await bridge.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  const { sessionId } = await bridge.startSession({ cwd, title: "原生引用与归档" });
+  const filesRes = await bridge.listWorkspaceFiles({ sessionId, query: "play" });
+  assert.equal(filesRes.files.length, 1);
+  assert.equal(filesRes.files[0].relPath, "src/player.ts");
+  assert.equal((await bridge.listWorkspaceFiles({ sessionId, query: "ignored" })).files.length, 0);
+
+  await bridge.sendPrompt({
+    sessionId,
+    prompt: "请检查这个文件",
+    mentions: [{ name: "player.ts", path: path.join(cwd, "src", "player.ts") }],
+    wait: true,
+  });
+  const blocks = harness.getLastPromptBlocks();
+  assert.equal(blocks[0].type, "text");
+  assert.equal(blocks[1].type, "resource_link");
+  assert.equal(blocks[1].name, "player.ts");
+  assert.match(blocks[1].uri, /^file:\/\//);
+  const userItem = (await bridge.getSessionSnapshot(sessionId)).timeline.find((i) => i.kind === "user");
+  assert.equal(userItem.mentions[0].name, "player.ts");
+
+  await bridge.manageProject({ action: "archive_session", sessionId });
+  assert.equal(bridge.projectPrefs.archivedSessions.includes(sessionId), true);
+  await bridge.manageProject({ action: "unarchive_session", sessionId });
+  assert.equal(bridge.projectPrefs.archivedSessions.includes(sessionId), false);
+});
